@@ -246,7 +246,9 @@ func (k *KamajiDriver) reconcileSeedManagedAddons(ctx context.Context, ns, clust
 		_ = cleanupTenantMetricsServer(ctx, tClient)
 	}
 
-	if strings.TrimSpace(cfg.PodIdentityWebhookImage) != "" && strings.TrimSpace(desired.GetOidcIssuerUrl()) != "" {
+	if strings.TrimSpace(cfg.PodIdentityWebhookImage) != "" &&
+		strings.TrimSpace(desired.GetOidcIssuerUrl()) != "" &&
+		strings.TrimSpace(desired.GetPodIdentityCredentialsUrl()) != "" {
 		_ = reconcileTenantPodIdentityWebhook(ctx, tClient, desired, cfg, isHA)
 	}
 }

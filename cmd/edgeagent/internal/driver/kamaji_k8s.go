@@ -402,8 +402,9 @@ func buildKamajiTCPUnstructured(ns string, desired *edgev1.DesiredCluster, seedP
 	}
 	extraArgs := map[string]any{}
 	if oidcIssuer := strings.TrimRight(strings.TrimSpace(desired.GetOidcIssuerUrl()), "/"); oidcIssuer != "" {
-		// Deliberately exclude https://iam.leaflow.cloud from --api-audiences so IAM-audience
-		// projected tokens can NEVER be replayed as bearer credentials against tenant kube-apiserver.
+		// Deliberately exclude both https://auth.grove.leaflow.cloud (Grove Pod Identity audience)
+		// and https://iam.leaflow.cloud (external OIDC federation audience) from --api-audiences so
+		// projected workload tokens can NEVER be replayed as bearer credentials against tenant kube-apiserver.
 		// kube-apiserver still mints projected tokens for any requested audience via TokenRequest.
 		apiArgs := []any{
 			"--service-account-issuer=" + oidcIssuer,

@@ -63,13 +63,13 @@ func TestReconcileTenantPodIdentityWebhook(t *testing.T) {
 	ctx := context.Background()
 	kube := fake.NewSimpleClientset()
 	desired := &edgev1.DesiredCluster{
-		ClusterId:           "gcls_01test",
-		OidcIssuerUrl:       "https://oidc.grove.leaflow.cloud/clusters/gcls_01test",
-		IamTokenExchangeUrl: "https://account.leaflow.cloud/api/v1/oauth/token",
-		ProjectId:           "019a0000-0000-7000-8000-000000000099",
+		ClusterId:                 "gcls_01test",
+		OidcIssuerUrl:             "https://oidc.grove.leaflow.cloud/clusters/gcls_01test",
+		PodIdentityCredentialsUrl: "https://auth.grove.leaflow.cloud/auth/v1/clusters/gcls_01test/token",
+		PodIdentityAudience:       "https://auth.grove.leaflow.cloud",
 	}
 	cfg := SeedAddonConfig{
-		PodIdentityWebhookImage: "registry.test/grove-podidentity:v1.1.0",
+		PodIdentityWebhookImage: "registry.test/grove-podidentity:v2.0.0",
 	}
 
 	if err := reconcileTenantPodIdentityWebhook(ctx, kube, desired, cfg, false); err != nil {
@@ -86,6 +86,39 @@ func TestReconcileTenantPodIdentityWebhook(t *testing.T) {
 	if *dep.Spec.Replicas != 1 {
 		t.Fatalf("expected 1 replica, got %d", *dep.Spec.Replicas)
 	}
+	wantArgs := []string{
+		"--listen=:8443",
+		"--tls-cert=/tls/tls.crt",
+		"--tls-key=/tls/tls.key",
+		"--credentials-url=https://auth.grove.leaflow.cloud/auth/v1/clusters/gcls_01test/token",
+		"--audience=https://auth.grove.leaflow.cloud",
+	}
+	gotArgs := dep.Spec.Template.Spec.Containers[0].Args
+	if len(gotArgs) != len(wantArgs) {
+		t.Fatalf("unexpected webhook args: got %v want %v", gotArgs, wantArgs)
+	}
+	for i := range wantArgs {
+		if gotArgs[i] != wantArgs[i] {
+			t.Fatalf("arg[%d] mismatch: got %q want %q", i, gotArgs[i], wantArgs[i])
+		}
+	}
+
+	// Updating credentials URL / HA tier updates the existing Deployment spec cleanly.
+	desired.PodIdentityCredentialsUrl = "https://auth.staging.grove.leaflow.cloud/auth/v1/clusters/gcls_01test/token"
+	if err := reconcileTenantPodIdentityWebhook(ctx, kube, desired, cfg, true); err != nil {
+		t.Fatalf("third reconcile after config change failed: %v", err)
+	}
+	depUpdated, err := kube.AppsV1().Deployments("kube-system").Get(ctx, podIdentityWebhookName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get updated deployment: %v", err)
+	}
+	if *depUpdated.Spec.Replicas != 2 {
+		t.Fatalf("expected 2 replicas for HA, got %d", *depUpdated.Spec.Replicas)
+	}
+	if depUpdated.Spec.Template.Spec.Containers[0].Args[3] != "--credentials-url="+desired.PodIdentityCredentialsUrl {
+		t.Fatalf("expected updated credentials-url arg, got %v", depUpdated.Spec.Template.Spec.Containers[0].Args)
+	}
+
 	sec, err := kube.CoreV1().Secrets("kube-system").Get(ctx, podIdentityTLSSecretName, metav1.GetOptions{})
 	if err != nil || len(sec.Data["ca.crt"]) == 0 || len(sec.Data["tls.crt"]) == 0 {
 		t.Fatalf("expected TLS secret populated, err=%v", err)

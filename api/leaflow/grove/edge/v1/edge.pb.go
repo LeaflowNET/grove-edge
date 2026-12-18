@@ -443,16 +443,16 @@ type DesiredCluster struct {
 	ControlPlaneAdvertiseIp string `protobuf:"bytes,19,opt,name=control_plane_advertise_ip,json=controlPlaneAdvertiseIp,proto3" json:"control_plane_advertise_ip,omitempty"`
 	// Active IAM-to-RBAC access entries synchronized continuously into the tenant Kubernetes cluster.
 	AccessEntries []*DesiredAccessEntry `protobuf:"bytes,20,rep,name=access_entries,json=accessEntries,proto3" json:"access_entries,omitempty"`
-	// Cluster OIDC issuer URL configured on kube-apiserver (--service-account-issuer) for IAM IRSA.
+	// Cluster OIDC issuer URL configured on kube-apiserver (--service-account-issuer).
 	OidcIssuerUrl string `protobuf:"bytes,21,opt,name=oidc_issuer_url,json=oidcIssuerUrl,proto3" json:"oidc_issuer_url,omitempty"`
-	// Leaflow IAM RFC 8693 token exchange endpoint injected into annotated Pods by grove-pod-identity-webhook.
-	IamTokenExchangeUrl string `protobuf:"bytes,22,opt,name=iam_token_exchange_url,json=iamTokenExchangeUrl,proto3" json:"iam_token_exchange_url,omitempty"`
-	// Owning Leaflow project UUID injected as default LEAFLOW_PROJECT_ID by grove-pod-identity-webhook.
-	ProjectId string `protobuf:"bytes,23,opt,name=project_id,json=projectId,proto3" json:"project_id,omitempty"`
 	// Tenant VPC IPv4 CIDR (e.g. "10.90.0.0/16") used by Cilium ip-masq-agent nonMasqueradeCIDRs in cilium_eni mode.
-	VpcCidr       string `protobuf:"bytes,24,opt,name=vpc_cidr,json=vpcCidr,proto3" json:"vpc_cidr,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	VpcCidr string `protobuf:"bytes,24,opt,name=vpc_cidr,json=vpcCidr,proto3" json:"vpc_cidr,omitempty"`
+	// Grove Pod Identity credentials endpoint injected as LEAFLOW_CREDENTIALS_URI by grove-pod-identity-webhook.
+	PodIdentityCredentialsUrl string `protobuf:"bytes,25,opt,name=pod_identity_credentials_url,json=podIdentityCredentialsUrl,proto3" json:"pod_identity_credentials_url,omitempty"`
+	// Projected Kubernetes ServiceAccountToken audience accepted by Grove Auth API (excluded from kube-apiserver --api-audiences).
+	PodIdentityAudience string `protobuf:"bytes,26,opt,name=pod_identity_audience,json=podIdentityAudience,proto3" json:"pod_identity_audience,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *DesiredCluster) Reset() {
@@ -632,23 +632,23 @@ func (x *DesiredCluster) GetOidcIssuerUrl() string {
 	return ""
 }
 
-func (x *DesiredCluster) GetIamTokenExchangeUrl() string {
-	if x != nil {
-		return x.IamTokenExchangeUrl
-	}
-	return ""
-}
-
-func (x *DesiredCluster) GetProjectId() string {
-	if x != nil {
-		return x.ProjectId
-	}
-	return ""
-}
-
 func (x *DesiredCluster) GetVpcCidr() string {
 	if x != nil {
 		return x.VpcCidr
+	}
+	return ""
+}
+
+func (x *DesiredCluster) GetPodIdentityCredentialsUrl() string {
+	if x != nil {
+		return x.PodIdentityCredentialsUrl
+	}
+	return ""
+}
+
+func (x *DesiredCluster) GetPodIdentityAudience() string {
+	if x != nil {
+		return x.PodIdentityAudience
 	}
 	return ""
 }
@@ -3713,7 +3713,7 @@ const file_leaflow_grove_edge_v1_edge_proto_rawDesc = "" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12\x18\n" +
 	"\aenabled\x18\x03 \x01(\bR\aenabled\x12\x1f\n" +
 	"\vconfig_json\x18\x04 \x01(\tR\n" +
-	"configJson\"\x9c\t\n" +
+	"configJson\"\xed\t\n" +
 	"\x0eDesiredCluster\x12\x1d\n" +
 	"\n" +
 	"cluster_id\x18\x01 \x01(\tR\tclusterId\x12-\n" +
@@ -3737,11 +3737,11 @@ const file_leaflow_grove_edge_v1_edge_proto_rawDesc = "" +
 	"\x0fextra_cert_sans\x18\x12 \x03(\tR\rextraCertSans\x12;\n" +
 	"\x1acontrol_plane_advertise_ip\x18\x13 \x01(\tR\x17controlPlaneAdvertiseIp\x12P\n" +
 	"\x0eaccess_entries\x18\x14 \x03(\v2).leaflow.grove.edge.v1.DesiredAccessEntryR\raccessEntries\x12&\n" +
-	"\x0foidc_issuer_url\x18\x15 \x01(\tR\roidcIssuerUrl\x123\n" +
-	"\x16iam_token_exchange_url\x18\x16 \x01(\tR\x13iamTokenExchangeUrl\x12\x1d\n" +
-	"\n" +
-	"project_id\x18\x17 \x01(\tR\tprojectId\x12\x19\n" +
-	"\bvpc_cidr\x18\x18 \x01(\tR\avpcCidr\"\xd9\x01\n" +
+	"\x0foidc_issuer_url\x18\x15 \x01(\tR\roidcIssuerUrl\x12\x19\n" +
+	"\bvpc_cidr\x18\x18 \x01(\tR\avpcCidr\x12?\n" +
+	"\x1cpod_identity_credentials_url\x18\x19 \x01(\tR\x19podIdentityCredentialsUrl\x122\n" +
+	"\x15pod_identity_audience\x18\x1a \x01(\tR\x13podIdentityAudienceJ\x04\b\x16\x10\x17J\x04\b\x17\x10\x18R\x16iam_token_exchange_urlR\n" +
+	"project_id\"\xd9\x01\n" +
 	"\x12DesiredAccessEntry\x12\x19\n" +
 	"\bentry_id\x18\x01 \x01(\tR\aentryId\x12%\n" +
 	"\x0eprincipal_type\x18\x02 \x01(\tR\rprincipalType\x12!\n" +

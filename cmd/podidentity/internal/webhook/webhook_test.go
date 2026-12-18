@@ -2,10 +2,10 @@ package webhook
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	admissionv1 "k8s.io/api/admission/v1"
@@ -46,20 +46,20 @@ func sendReview(t *testing.T, mutator *Mutator, pod *corev1.Pod) *admissionv1.Ad
 	return out.Response
 }
 
-func TestMutator_InjectsProjectedTokenAndEnvFromServiceAccount(t *testing.T) {
+func TestMutator_InjectsProjectedTokenAndCredentialsEnvFromServiceAccount(t *testing.T) {
 	kube := fake.NewSimpleClientset(&corev1.ServiceAccount{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "orders-sa",
 			Namespace: "prod",
 			Annotations: map[string]string{
-				AnnotationServiceAccountID: "019a0000-0000-7000-8000-000000000001",
+				AnnotationWorkloadIdentity: "true",
 				AnnotationTokenExpiration:  "7200",
 			},
 		},
 	})
+	credsURI := "https://auth.grove.leaflow.cloud/auth/v1/clusters/gcls_01test/token"
 	mut := NewMutator(kube, Config{
-		ProjectID:        "019a0000-0000-7000-8000-000000000099",
-		TokenExchangeURL: "https://account.leaflow.cloud/api/v1/oauth/token",
+		CredentialsURL: credsURI,
 	}, nil)
 
 	pod := &corev1.Pod{
@@ -86,12 +86,35 @@ func TestMutator_InjectsProjectedTokenAndEnvFromServiceAccount(t *testing.T) {
 	if err := json.Unmarshal(resp.Patch, &ops); err != nil {
 		t.Fatalf("unmarshal patch: %v", err)
 	}
-	// Expect: 1 volume add + initContainer (mount + env) + app container (mount + 4 env appends)
-	if len(ops) != 8 {
-		t.Fatalf("expected 8 patch ops, got %d: %s", len(ops), string(resp.Patch))
+	// Expect: 1 volume add + initContainer (mount + env) + app container (mount + 2 env appends) = 6 ops
+	if len(ops) != 6 {
+		t.Fatalf("expected 6 patch ops, got %d: %s", len(ops), string(resp.Patch))
 	}
 	if ops[0].Path != "/spec/volumes" {
 		t.Fatalf("expected /spec/volumes, got %s", ops[0].Path)
+	}
+	patchStr := string(resp.Patch)
+	for _, want := range []string{
+		DefaultAudience,
+		EnvCredentialsURI,
+		credsURI,
+		EnvCredentialsAuthTokenFile,
+		TokenFile,
+	} {
+		if !strings.Contains(patchStr, want) {
+			t.Fatalf("expected patch to contain %q, got %s", want, patchStr)
+		}
+	}
+	if strings.Contains(patchStr, "LEAFLOW_SERVICE_ACCOUNT_ID") || strings.Contains(patchStr, "LEAFLOW_PROJECT_ID") {
+		t.Fatalf("patch must not inject legacy IRSA env vars, got %s", patchStr)
+	}
+
+	// Verify Pod-level opt-out overrides SA-level opt-in.
+	optOutPod := pod.DeepCopy()
+	optOutPod.Annotations = map[string]string{AnnotationWorkloadIdentity: "false"}
+	respOptOut := sendReview(t, mut, optOutPod)
+	if !respOptOut.Allowed || len(respOptOut.Patch) != 0 {
+		t.Fatalf("expected pod-level opt-out to produce no-op patch, got %s", string(respOptOut.Patch))
 	}
 
 	// Verify already-injected Pod is skipped idempotently.
@@ -102,11 +125,13 @@ func TestMutator_InjectsProjectedTokenAndEnvFromServiceAccount(t *testing.T) {
 	}
 }
 
-func TestMutator_SkipsUnannotatedServiceAccount(t *testing.T) {
+func TestMutator_SkipsUnannotatedOrUnconfigured(t *testing.T) {
 	kube := fake.NewSimpleClientset(&corev1.ServiceAccount{
 		ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "default"},
 	})
-	mut := NewMutator(kube, Config{ProjectID: "proj-1"}, nil)
+	mut := NewMutator(kube, Config{
+		CredentialsURL: "https://auth.grove.leaflow.cloud/auth/v1/clusters/gcls_01test/token",
+	}, nil)
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "plain", Namespace: "default"},
 		Spec: corev1.PodSpec{
@@ -117,5 +142,19 @@ func TestMutator_SkipsUnannotatedServiceAccount(t *testing.T) {
 	if !resp.Allowed || len(resp.Patch) != 0 {
 		t.Fatalf("expected allowed no-op for unannotated SA, got patch=%s", string(resp.Patch))
 	}
-	_ = context.Background()
+
+	// Pod-level opt-in works even when SA is unannotated.
+	podOptIn := pod.DeepCopy()
+	podOptIn.Annotations = map[string]string{AnnotationWorkloadIdentity: "true"}
+	respOptIn := sendReview(t, mut, podOptIn)
+	if !respOptIn.Allowed || len(respOptIn.Patch) == 0 {
+		t.Fatalf("expected patch when pod explicitly opts in")
+	}
+
+	// Missing CredentialsURL skips cleanly.
+	unconfigured := NewMutator(kube, Config{}, nil)
+	respUnconf := sendReview(t, unconfigured, podOptIn)
+	if !respUnconf.Allowed || len(respUnconf.Patch) != 0 {
+		t.Fatalf("expected no-op when credentials URL is empty, got %s", string(respUnconf.Patch))
+	}
 }

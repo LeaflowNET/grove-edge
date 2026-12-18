@@ -1,6 +1,7 @@
 // Package webhook implements the tenant-side MutatingAdmissionWebhook that injects
-// projected Kubernetes OIDC ServiceAccount tokens and Leaflow IRSA environment variables
-// into Pods whose ServiceAccount carries iam.leaflow.cloud/service-account-id.
+// projected Kubernetes ServiceAccount tokens and unified Leaflow Workload Identity
+// credentials environment variables into Pods opted in via
+// iam.leaflow.cloud/workload-identity: "true" on the ServiceAccount or Pod.
 package webhook
 
 import (
@@ -20,11 +21,11 @@ import (
 )
 
 const (
-	AnnotationServiceAccountID = "iam.leaflow.cloud/service-account-id"
+	AnnotationWorkloadIdentity = "iam.leaflow.cloud/workload-identity"
 	AnnotationAudience         = "iam.leaflow.cloud/audience"
 	AnnotationTokenExpiration  = "iam.leaflow.cloud/token-expiration"
 
-	DefaultAudience        = "https://iam.leaflow.cloud"
+	DefaultAudience        = "https://auth.grove.leaflow.cloud"
 	DefaultTokenExpiration = int64(3600)
 	MinTokenExpiration     = int64(600)
 	MaxTokenExpiration     = int64(86400)
@@ -33,19 +34,16 @@ const (
 	MountPath  = "/var/run/secrets/leaflow.cloud/serviceaccount"
 	TokenFile  = MountPath + "/token"
 
-	EnvWebIdentityTokenFile = "LEAFLOW_WEB_IDENTITY_TOKEN_FILE"
-	EnvServiceAccountID     = "LEAFLOW_SERVICE_ACCOUNT_ID"
-	EnvProjectID            = "LEAFLOW_PROJECT_ID"
-	EnvTokenExchangeURL     = "LEAFLOW_TOKEN_EXCHANGE_URL"
+	EnvCredentialsURI           = "LEAFLOW_CREDENTIALS_URI"
+	EnvCredentialsAuthTokenFile = "LEAFLOW_CREDENTIALS_AUTH_TOKEN_FILE"
 
 	maxAdmissionBodyBytes = 1 << 20
 )
 
 // Config configures the Pod Identity Mutator.
 type Config struct {
-	ProjectID        string
-	TokenExchangeURL string
-	DefaultAudience  string
+	CredentialsURL  string
+	DefaultAudience string
 }
 
 // Mutator handles Kubernetes MutatingAdmissionWebhook requests for Pod creation.
@@ -57,8 +55,11 @@ type Mutator struct {
 
 // NewMutator constructs a Mutator with optional in-cluster Kubernetes client.
 func NewMutator(kube kubernetes.Interface, cfg Config, log *slog.Logger) *Mutator {
+	cfg.CredentialsURL = strings.TrimSpace(cfg.CredentialsURL)
 	if strings.TrimSpace(cfg.DefaultAudience) == "" {
 		cfg.DefaultAudience = DefaultAudience
+	} else {
+		cfg.DefaultAudience = strings.TrimSpace(cfg.DefaultAudience)
 	}
 	if log == nil {
 		log = slog.Default()
@@ -109,7 +110,7 @@ func (m *Mutator) admit(ctx context.Context, req *admissionv1.AdmissionRequest) 
 		UID:     req.UID,
 		Allowed: true,
 	}
-	if len(req.Object.Raw) == 0 {
+	if m.cfg.CredentialsURL == "" || len(req.Object.Raw) == 0 {
 		return resp
 	}
 	var pod corev1.Pod
@@ -125,12 +126,12 @@ func (m *Mutator) admit(ctx context.Context, req *admissionv1.AdmissionRequest) 
 		ns = "default"
 	}
 
-	iamSAID, audience, expSec := m.resolveInjectionTarget(ctx, ns, &pod)
-	if iamSAID == "" {
+	enabled, audience, expSec := m.resolveInjectionTarget(ctx, ns, &pod)
+	if !enabled {
 		return resp
 	}
 
-	ops := m.buildPodPatches(&pod, iamSAID, audience, expSec)
+	ops := m.buildPodPatches(&pod, audience, expSec)
 	if len(ops) == 0 {
 		return resp
 	}
@@ -145,7 +146,7 @@ func (m *Mutator) admit(ctx context.Context, req *admissionv1.AdmissionRequest) 
 	return resp
 }
 
-func (m *Mutator) resolveInjectionTarget(ctx context.Context, ns string, pod *corev1.Pod) (iamSAID, audience string, expSec int64) {
+func (m *Mutator) resolveInjectionTarget(ctx context.Context, ns string, pod *corev1.Pod) (enabled bool, audience string, expSec int64) {
 	audience = m.cfg.DefaultAudience
 	expSec = DefaultTokenExpiration
 
@@ -163,7 +164,9 @@ func (m *Mutator) resolveInjectionTarget(ctx context.Context, ns string, pod *co
 		}
 	}
 	if ann != nil {
-		iamSAID = strings.TrimSpace(ann[AnnotationServiceAccountID])
+		if parsed, ok := parseBoolAnnotation(ann[AnnotationWorkloadIdentity]); ok {
+			enabled = parsed
+		}
 		if v := strings.TrimSpace(ann[AnnotationAudience]); v != "" {
 			audience = v
 		}
@@ -171,10 +174,10 @@ func (m *Mutator) resolveInjectionTarget(ctx context.Context, ns string, pod *co
 			expSec = clampExpiration(v)
 		}
 	}
-	// Pod annotations can also specify or override the target SA ID / audience / expiration.
+	// Pod annotations can explicitly opt in ("true") or opt out ("false"), and override audience/expiration.
 	if pod.Annotations != nil {
-		if v := strings.TrimSpace(pod.Annotations[AnnotationServiceAccountID]); v != "" {
-			iamSAID = v
+		if parsed, ok := parseBoolAnnotation(pod.Annotations[AnnotationWorkloadIdentity]); ok {
+			enabled = parsed
 		}
 		if v := strings.TrimSpace(pod.Annotations[AnnotationAudience]); v != "" {
 			audience = v
@@ -183,7 +186,18 @@ func (m *Mutator) resolveInjectionTarget(ctx context.Context, ns string, pod *co
 			expSec = clampExpiration(v)
 		}
 	}
-	return iamSAID, audience, expSec
+	return enabled, audience, expSec
+}
+
+func parseBoolAnnotation(raw string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "true":
+		return true, true
+	case "false":
+		return false, true
+	default:
+		return false, false
+	}
 }
 
 func clampExpiration(raw string) int64 {
@@ -200,7 +214,7 @@ func clampExpiration(raw string) int64 {
 	return v
 }
 
-func (m *Mutator) buildPodPatches(pod *corev1.Pod, iamSAID, audience string, expSec int64) []jsonPatchOp {
+func (m *Mutator) buildPodPatches(pod *corev1.Pod, audience string, expSec int64) []jsonPatchOp {
 	for _, vol := range pod.Spec.Volumes {
 		if vol.Name == VolumeName {
 			return nil
@@ -231,14 +245,8 @@ func (m *Mutator) buildPodPatches(pod *corev1.Pod, iamSAID, audience string, exp
 	}
 
 	desiredEnvs := []corev1.EnvVar{
-		{Name: EnvWebIdentityTokenFile, Value: TokenFile},
-		{Name: EnvServiceAccountID, Value: iamSAID},
-	}
-	if pid := strings.TrimSpace(m.cfg.ProjectID); pid != "" {
-		desiredEnvs = append(desiredEnvs, corev1.EnvVar{Name: EnvProjectID, Value: pid})
-	}
-	if txURL := strings.TrimSpace(m.cfg.TokenExchangeURL); txURL != "" {
-		desiredEnvs = append(desiredEnvs, corev1.EnvVar{Name: EnvTokenExchangeURL, Value: txURL})
+		{Name: EnvCredentialsURI, Value: m.cfg.CredentialsURL},
+		{Name: EnvCredentialsAuthTokenFile, Value: TokenFile},
 	}
 
 	ops = append(ops, patchContainers("initContainers", pod.Spec.InitContainers, desiredEnvs)...)

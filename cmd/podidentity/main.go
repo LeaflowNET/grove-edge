@@ -1,5 +1,6 @@
 // podidentity runs inside tenant kube-system as a credential-free MutatingAdmissionWebhook
-// injecting projected OIDC ServiceAccount tokens and Leaflow IRSA environment variables into Pods.
+// injecting projected Kubernetes ServiceAccount tokens and unified Leaflow Workload Identity
+// credentials environment variables (LEAFLOW_CREDENTIALS_URI, LEAFLOW_CREDENTIALS_AUTH_TOKEN_FILE).
 package main
 
 import (
@@ -28,9 +29,8 @@ func main() {
 	listenAddr := flag.String("listen", envOr("GROVE_POD_IDENTITY_LISTEN", ":8443"), "HTTPS listen address")
 	tlsCert := flag.String("tls-cert", envOr("GROVE_POD_IDENTITY_TLS_CERT", "/tls/tls.crt"), "TLS server certificate path")
 	tlsKey := flag.String("tls-key", envOr("GROVE_POD_IDENTITY_TLS_KEY", "/tls/tls.key"), "TLS private key path")
-	projectID := flag.String("project-id", envOr("LEAFLOW_PROJECT_ID", ""), "Leaflow IAM project UUID injected into mutated Pods")
-	tokenExchangeURL := flag.String("token-exchange-url", envOr("LEAFLOW_TOKEN_EXCHANGE_URL", "https://account.leaflow.cloud/api/v1/oauth/token"), "Leaflow IAM RFC 8693 token exchange endpoint URL")
-	audience := flag.String("audience", envOr("LEAFLOW_IAM_AUDIENCE", webhook.DefaultAudience), "Default projected OIDC token audience")
+	credentialsURL := flag.String("credentials-url", envOr("LEAFLOW_CREDENTIALS_URI", ""), "Grove Pod Auth credentials endpoint URL injected as LEAFLOW_CREDENTIALS_URI")
+	audience := flag.String("audience", envOr("LEAFLOW_POD_IDENTITY_AUDIENCE", webhook.DefaultAudience), "Default projected ServiceAccountToken audience")
 	flag.Parse()
 
 	var kube kubernetes.Interface
@@ -45,9 +45,8 @@ func main() {
 	}
 
 	mutator := webhook.NewMutator(kube, webhook.Config{
-		ProjectID:        strings.TrimSpace(*projectID),
-		TokenExchangeURL: strings.TrimSpace(*tokenExchangeURL),
-		DefaultAudience:  strings.TrimSpace(*audience),
+		CredentialsURL:  strings.TrimSpace(*credentialsURL),
+		DefaultAudience: strings.TrimSpace(*audience),
 	}, log)
 
 	mux := http.NewServeMux()
@@ -68,7 +67,11 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Info("grove-pod-identity-webhook listening", "addr", *listenAddr, "project_id", *projectID)
+		log.Info("grove-pod-identity-webhook listening",
+			"addr", *listenAddr,
+			"credentials_url", strings.TrimSpace(*credentialsURL),
+			"audience", strings.TrimSpace(*audience),
+		)
 		if err := srv.ListenAndServeTLS(*tlsCert, *tlsKey); err != nil && err != http.ErrServerClosed {
 			log.Error("webhook server exited with error", "error", err)
 			os.Exit(1)

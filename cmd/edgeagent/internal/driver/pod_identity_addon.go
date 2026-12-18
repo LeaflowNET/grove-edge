@@ -33,8 +33,9 @@ const (
 )
 
 // reconcileTenantPodIdentityWebhook reconciles a credential-free MutatingAdmissionWebhook inside
-// the tenant's kube-system namespace so pods whose ServiceAccount carries
-// iam.leaflow.cloud/service-account-id automatically receive projected OIDC tokens and env vars.
+// the tenant's kube-system namespace so pods opted into Workload Identity
+// (iam.leaflow.cloud/workload-identity: "true") automatically receive projected ServiceAccount
+// tokens and LEAFLOW_CREDENTIALS_URI / LEAFLOW_CREDENTIALS_AUTH_TOKEN_FILE env vars.
 func reconcileTenantPodIdentityWebhook(
 	ctx context.Context,
 	tClient kubernetes.Interface,
@@ -42,7 +43,7 @@ func reconcileTenantPodIdentityWebhook(
 	cfg SeedAddonConfig,
 	isHA bool,
 ) error {
-	if tClient == nil || desired == nil || strings.TrimSpace(cfg.PodIdentityWebhookImage) == "" {
+	if tClient == nil || desired == nil || strings.TrimSpace(cfg.PodIdentityWebhookImage) == "" || strings.TrimSpace(desired.GetPodIdentityCredentialsUrl()) == "" {
 		return nil
 	}
 
@@ -117,12 +118,10 @@ func reconcileTenantPodIdentityWebhook(
 		"--listen=:8443",
 		"--tls-cert=/tls/tls.crt",
 		"--tls-key=/tls/tls.key",
+		"--credentials-url=" + strings.TrimSpace(desired.GetPodIdentityCredentialsUrl()),
 	}
-	if pid := strings.TrimSpace(desired.GetProjectId()); pid != "" {
-		args = append(args, "--project-id="+pid)
-	}
-	if txURL := strings.TrimSpace(desired.GetIamTokenExchangeUrl()); txURL != "" {
-		args = append(args, "--token-exchange-url="+txURL)
+	if aud := strings.TrimSpace(desired.GetPodIdentityAudience()); aud != "" {
+		args = append(args, "--audience="+aud)
 	}
 
 	labels := map[string]string{
