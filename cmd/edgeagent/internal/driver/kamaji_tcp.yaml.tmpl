@@ -1,0 +1,38 @@
+apiVersion: kamaji.clastix.io/v1alpha1
+kind: TenantControlPlane
+metadata:
+  name: {{ .ClusterID }}
+  namespace: grove-tenants
+  labels:
+    grove.leaflow.io/cluster-id: {{ .ClusterID }}
+    grove.leaflow.io/generation: "{{ .DesiredGeneration }}"
+spec:
+  dataStore: {{ .EtcdDatastoreName }}
+  controlPlane:
+    deployment:
+      replicas: {{ .Replicas }}
+      registrySettings:
+        registry: registry.k8s.io
+    service:
+      serviceType: ClusterIP
+    ingress:
+      hostname: {{ .APIServerDomain }}:6443
+  kubernetes:
+    version: v{{ .KubernetesVersion }}
+    kubelet:
+      cgroupfs: systemd
+  networkProfile:
+    port: 6443
+    podCidr: {{ .PodCIDR }}
+    serviceCidr: {{ .ServiceCIDR }}
+    certSANs:
+      - {{ .APIServerDomain }}
+{{- range .ExtraCertSANs }}
+      - {{ . }}
+{{- end }}
+  addons:
+    coreDNS: {}
+    kubeProxy: {}
+    konnectivity:
+      server:
+        port: 8132

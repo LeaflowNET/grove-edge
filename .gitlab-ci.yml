@@ -1,0 +1,115 @@
+stages:
+  - test
+  - image
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_TAG'
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
+      when: never
+    - if: '$CI_COMMIT_BRANCH'
+
+variables:
+  GOPRIVATE: leafdev.top
+  GOPROXY: https://goproxy.cn,direct
+  GOWORK: "off"
+  GOTOOLCHAIN: local
+  GO_IMAGE: golang:1.27.4
+  BUILD_GO_IMAGE: golang:1.27.4-alpine
+  RUNTIME_IMAGE: alpine:3.24
+  CSI_RUNTIME_IMAGE: debian:trixie-slim
+  DOCKER_BUILDKIT: "1"
+  IMAGE_CMDS: "ccm csi edgeagent endpointproxy podidentity"
+
+.git-auth: &git-auth
+  - git config --global url."https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}/".insteadOf "https://${CI_SERVER_HOST}/"
+
+go:verify:
+  stage: test
+  image: $GO_IMAGE
+  variables:
+    GOCACHE: ${CI_PROJECT_DIR}/.cache/go-build
+    GOMODCACHE: ${CI_PROJECT_DIR}/.cache/go-mod
+  cache:
+    - key:
+        files:
+          - go.sum
+        prefix: go-mod
+      paths:
+        - .cache/go-mod/cache/download/
+      policy: pull-push
+    - key: "go-build-$CI_COMMIT_REF_SLUG"
+      fallback_keys:
+        - go-build-main
+      paths:
+        - .cache/go-build/
+      policy: pull-push
+  before_script: *git-auth
+  script:
+    - go mod verify
+    - go vet ./...
+    - go test -race -count=1 ./...
+    - go build ./cmd/...
+  after_script:
+    - rm -f "$HOME/.gitconfig"
+
+assert-no-replace:
+  stage: test
+  image: alpine:3.24
+  script:
+    - |
+      if grep -qE '^[[:space:]]*replace[[:space:]]' go.mod; then
+        echo "go.mod 中存在本地 replace 指令" >&2
+        exit 1
+      fi
+
+assert-image-cmds:
+  stage: test
+  image: alpine:3.24
+  script:
+    - |
+      have=$(for dir in cmd/*; do [ -f "$dir/main.go" ] && basename "$dir"; done | sort | tr '\n' ' ')
+      want=$(printf '%s\n' $IMAGE_CMDS | sort | tr '\n' ' ')
+      if [ "$have" != "$want" ]; then
+        echo "cmd/ 与 IMAGE_CMDS 不一致: have=$have want=$want" >&2
+        exit 1
+      fi
+
+build-image:
+  stage: image
+  variables:
+    BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
+  image: docker:27
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+  before_script:
+    - |
+      umask 077
+      cat > /tmp/gitconfig <<EOF
+      [url "https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}/"]
+      	insteadOf = https://${CI_SERVER_HOST}/
+      EOF
+    - printf '%s' "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+  script:
+    - |
+      set -e
+      for cmd in $IMAGE_CMDS; do
+        target="runtime"
+        if [ "$cmd" = "csi" ]; then
+          target="runtime-csi"
+        fi
+        echo "=== building grove-$cmd ($target) ==="
+        docker build \
+          --platform linux/amd64 \
+          --target "$target" \
+          --build-arg CMD="$cmd" \
+          --build-arg GO_IMAGE="$BUILD_GO_IMAGE" \
+          --build-arg RUNTIME_IMAGE="$RUNTIME_IMAGE" \
+          --build-arg CSI_RUNTIME_IMAGE="$CSI_RUNTIME_IMAGE" \
+          --secret id=gitconfig,src=/tmp/gitconfig \
+          -t "$CI_REGISTRY_IMAGE/$cmd:$CI_COMMIT_TAG" .
+        docker push "$CI_REGISTRY_IMAGE/$cmd:$CI_COMMIT_TAG"
+      done
+  after_script:
+    - rm -f /tmp/gitconfig

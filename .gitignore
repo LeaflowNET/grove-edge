@@ -1,0 +1,28 @@
+# 密钥与本地环境变量
+.env
+.env.*
+!.env.example
+
+# 本地契约预览与 Go Workspace（严禁提交）
+go.work
+go.work.sum
+/.preview/
+
+# 编译产物与缓存
+/bin/
+/dist/
+/ccm
+/csi
+/edgeagent
+/endpointproxy
+*.test
+*.out
+coverage.out
+/.cache/
+
+# IDE 与系统文件
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/launch.json
+.ci-gitconfig
