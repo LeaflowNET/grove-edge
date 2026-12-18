@@ -48,7 +48,7 @@ func main() {
 	podIdentityImage := flag.String("pod-identity-webhook-image", envOr("GROVE_POD_IDENTITY_WEBHOOK_IMAGE", ""), "Container image for tenant kube-system grove-pod-identity-webhook")
 	csiRegion := flag.String("csi-region", envOr("GROVE_CSI_REGION", ""), "Region code passed to Seed-hosted CSI controller/node")
 	csiDefaultAZ := flag.String("csi-default-az-id", envOr("GROVE_CSI_DEFAULT_AZ_ID", ""), "Fallback AvailabilityZone TypeID for CSI")
-	csiDefaultVolType := flag.String("csi-default-volume-type-id", envOr("GROVE_CSI_DEFAULT_VOLUME_TYPE_ID", ""), "Fallback Compute VolumeType TypeID for CSI")
+	csiDefaultVolType := flag.String("csi-default-volume-type-id", envOr("GROVE_CSI_DEFAULT_VOLUME_TYPE_ID", ""), "Optional fallback Compute VolumeType TypeID for CSI when control plane omits dynamic StorageClasses")
 	etcdSnapS3 := flag.String("etcd-snapshot-s3-uri", envOr("GROVE_ETCD_SNAPSHOT_S3_URI", ""), "Durable S3/HTTP PUT destination URI for etcd snapshots")
 	etcdSnapHostPath := flag.String("etcd-snapshot-host-path", envOr("GROVE_ETCD_SNAPSHOT_HOST_PATH", ""), "Durable Seed hostPath directory for etcd snapshots")
 	etcdSnapUploader := flag.String("etcd-snapshot-uploader-image", envOr("GROVE_ETCD_SNAPSHOT_UPLOADER_IMAGE", ""), "Container image with aws CLI for s3:// etcd snapshot uploads")
@@ -103,7 +103,7 @@ func main() {
 		CiliumImageRepository:     *ciliumImageRepo,
 		CSIRegion:                 *csiRegion,
 		CSIDefaultAZID:            *csiDefaultAZ,
-		CSIDefaultVolumeType:      *csiDefaultVolType,
+		CSIDefaultVolumeType:      strings.TrimSpace(*csiDefaultVolType),
 		EtcdSnapshotS3URI:          *etcdSnapS3,
 		EtcdSnapshotHostPath:       *etcdSnapHostPath,
 		EtcdSnapshotUploaderImage:  *etcdSnapUploader,

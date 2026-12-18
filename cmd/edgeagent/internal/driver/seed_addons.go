@@ -42,8 +42,79 @@ const (
 	annotationEdgeAuthHash     = "grove.leaflow.io/edge-auth-hash"
 	annotationHATier           = "grove.leaflow.io/ha-tier"
 	annotationCSISpecVersion   = "grove.leaflow.io/csi-spec-version"
+	annotationSpecHash         = "grove.leaflow.io/spec-hash"
+	annotationVolTypeName      = "grove.leaflow.io/volume-type-name"
+	annotationMinSizeGiB       = "grove.leaflow.io/min-size-gib"
+	annotationMaxSizeGiB       = "grove.leaflow.io/max-size-gib"
+	annotationSizeStepGiB      = "grove.leaflow.io/size-step-gib"
 	csiControllerSpecVersion   = "v2-snapshot"
 )
+
+// StorageClassSpec defines one Grove-managed StorageClass dynamically delivered by
+// Grove control plane from Compute's live regional VolumeType catalog.
+type StorageClassSpec struct {
+	Name           string `json:"name"`
+	VolumeTypeID   string `json:"volume_type_id,omitempty"`
+	VolumeTypeName string `json:"volume_type_name,omitempty"`
+	FSType         string `json:"fs_type,omitempty"`
+	IsDefault      bool   `json:"is_default,omitempty"`
+	MinSizeGiB     int64  `json:"min_size_gib,omitempty"`
+	MaxSizeGiB     int64  `json:"max_size_gib,omitempty"`
+	SizeStepGiB    int64  `json:"size_step_gib,omitempty"`
+}
+
+func parseDesiredStorageClasses(desired *edgev1.DesiredCluster, cfg SeedAddonConfig) []StorageClassSpec {
+	var out []StorageClassSpec
+	if desired != nil {
+		for _, ad := range desired.GetAddons() {
+			if !strings.EqualFold(strings.TrimSpace(ad.GetAddonType()), "grove_csi") {
+				continue
+			}
+			raw := strings.TrimSpace(ad.GetConfigJson())
+			if raw == "" || raw == "{}" {
+				break
+			}
+			var payload struct {
+				StorageClasses []StorageClassSpec `json:"storage_classes"`
+			}
+			if err := json.Unmarshal([]byte(raw), &payload); err == nil && len(payload.StorageClasses) > 0 {
+				seen := make(map[string]bool, len(payload.StorageClasses))
+				for _, sc := range payload.StorageClasses {
+					sc.Name = strings.TrimSpace(sc.Name)
+					if sc.Name == "" || seen[sc.Name] {
+						continue
+					}
+					seen[sc.Name] = true
+					sc.VolumeTypeID = strings.TrimSpace(sc.VolumeTypeID)
+					sc.VolumeTypeName = strings.TrimSpace(sc.VolumeTypeName)
+					sc.FSType = strings.TrimSpace(sc.FSType)
+					if sc.FSType == "" {
+						sc.FSType = "ext4"
+					}
+					out = append(out, sc)
+				}
+			}
+			break
+		}
+	}
+	if len(out) == 0 {
+		out = []StorageClassSpec{{
+			Name:         defaultStorageClassName,
+			VolumeTypeID: strings.TrimSpace(cfg.CSIDefaultVolumeType),
+			FSType:       "ext4",
+			IsDefault:    true,
+		}}
+	}
+	return out
+}
+
+func containersSpecHash(containers []corev1.Container) string {
+	h := sha256.New()
+	for _, c := range containers {
+		_, _ = fmt.Fprintf(h, "%s|%s|%s\n", c.Name, c.Image, strings.Join(c.Args, "\x00"))
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
 
 // SeedAddonConfig configures Seed-hosted control-plane addons (grove-csi-controller, grove-ccm),
 // tenant-side credential-free node plugins (grove-csi-node, metrics-server), air-gapped CNI overrides,
@@ -155,7 +226,7 @@ func (k *KamajiDriver) reconcileSeedManagedAddons(ctx context.Context, ns, clust
 	}
 
 	if wantCSI {
-		_ = reconcileTenantCSIDriverAndStorageClass(ctx, tClient, cfg)
+		_ = reconcileTenantCSIDriverAndStorageClass(ctx, tClient, desired, cfg)
 		_ = reconcileTenantVolumeSnapshotCRDsAndClass(ctx, tClient)
 		if strings.TrimSpace(cfg.CSIImage) != "" {
 			_ = reconcileTenantCSINodeDaemonSet(ctx, tClient, clusterID, cfg)
@@ -253,7 +324,7 @@ func upsertSecret(ctx context.Context, cli kubernetes.Interface, ns string, desi
 	return updErr
 }
 
-func reconcileTenantCSIDriverAndStorageClass(ctx context.Context, tClient kubernetes.Interface, cfg SeedAddonConfig) error {
+func reconcileTenantCSIDriverAndStorageClass(ctx context.Context, tClient kubernetes.Interface, desired *edgev1.DesiredCluster, cfg SeedAddonConfig) error {
 	attachRequired := true
 	podInfoOnMount := false
 	fsGroupPolicy := storagev1.FileFSGroupPolicy
@@ -277,40 +348,101 @@ func reconcileTenantCSIDriverAndStorageClass(ctx context.Context, tClient kubern
 	allowExpand := true
 	reclaim := corev1.PersistentVolumeReclaimDelete
 	bindMode := storagev1.VolumeBindingWaitForFirstConsumer
-	scParams := map[string]string{"fsType": "ext4"}
-	if vt := strings.TrimSpace(cfg.CSIDefaultVolumeType); vt != "" {
-		scParams["volumeTypeId"] = vt
-	}
-	sc := &storagev1.StorageClass{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: defaultStorageClassName,
-			Annotations: map[string]string{
-				"storageclass.kubernetes.io/is-default-class": "true",
+	desiredClasses := parseDesiredStorageClasses(desired, cfg)
+	for _, item := range desiredClasses {
+		scName := strings.TrimSpace(item.Name)
+		if scName == "" {
+			continue
+		}
+		fsType := strings.TrimSpace(item.FSType)
+		if fsType == "" {
+			fsType = "ext4"
+		}
+		scParams := map[string]string{"fsType": fsType}
+		if vt := strings.TrimSpace(item.VolumeTypeID); vt != "" {
+			scParams["volumeTypeId"] = vt
+		}
+		if vtName := strings.TrimSpace(item.VolumeTypeName); vtName != "" {
+			scParams["volumeTypeName"] = vtName
+		}
+		metaAnnotations := desiredStorageClassMetaAnnotations(item)
+		createAnnotations := maps.Clone(metaAnnotations)
+		if item.IsDefault {
+			if createAnnotations == nil {
+				createAnnotations = map[string]string{}
+			}
+			createAnnotations["storageclass.kubernetes.io/is-default-class"] = "true"
+		}
+		sc := &storagev1.StorageClass{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        scName,
+				Annotations: createAnnotations,
+				Labels:      map[string]string{labelGroveManagedBy: "grove-edgeagent"},
 			},
-			Labels: map[string]string{labelGroveManagedBy: "grove-edgeagent"},
-		},
-		Provisioner:          csiDriverName,
-		Parameters:           scParams,
-		ReclaimPolicy:        &reclaim,
-		VolumeBindingMode:    &bindMode,
-		AllowVolumeExpansion: &allowExpand,
-	}
-	if _, err := tClient.StorageV1().StorageClasses().Get(ctx, sc.Name, metav1.GetOptions{}); apierrors.IsNotFound(err) {
-		if _, cErr := tClient.StorageV1().StorageClasses().Create(ctx, sc, metav1.CreateOptions{}); cErr != nil && !apierrors.IsAlreadyExists(cErr) {
-			return cErr
+			Provisioner:          csiDriverName,
+			Parameters:           scParams,
+			ReclaimPolicy:        &reclaim,
+			VolumeBindingMode:    &bindMode,
+			AllowVolumeExpansion: &allowExpand,
+		}
+		existing, err := tClient.StorageV1().StorageClasses().Get(ctx, sc.Name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			if _, cErr := tClient.StorageV1().StorageClasses().Create(ctx, sc, metav1.CreateOptions{}); cErr != nil && !apierrors.IsAlreadyExists(cErr) {
+				return cErr
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		// Refresh mutable informational annotations (min/max/step/name) on Grove-managed StorageClasses
+		// when Compute's live volume type catalog changes, without touching immutable Parameters or
+		// clobbering any tenant override of storageclass.kubernetes.io/is-default-class.
+		if existing.Labels[labelGroveManagedBy] == "grove-edgeagent" && len(metaAnnotations) > 0 {
+			changed := false
+			upd := existing.DeepCopy()
+			if upd.Annotations == nil {
+				upd.Annotations = map[string]string{}
+			}
+			for k, v := range metaAnnotations {
+				if upd.Annotations[k] != v {
+					upd.Annotations[k] = v
+					changed = true
+				}
+			}
+			if changed {
+				if _, uErr := tClient.StorageV1().StorageClasses().Update(ctx, upd, metav1.UpdateOptions{}); uErr != nil {
+					return uErr
+				}
+			}
 		}
 	}
 	return nil
 }
 
-// reconcileTenantCSINodeDaemonSet deploys the credential-free grove-csi-node DaemonSet inside tenant kube-system.
+func desiredStorageClassMetaAnnotations(item StorageClassSpec) map[string]string {
+	out := map[string]string{}
+	if name := strings.TrimSpace(item.VolumeTypeName); name != "" {
+		out[annotationVolTypeName] = name
+	}
+	if item.MinSizeGiB > 0 {
+		out[annotationMinSizeGiB] = strconv.FormatInt(item.MinSizeGiB, 10)
+	}
+	if item.MaxSizeGiB > 0 {
+		out[annotationMaxSizeGiB] = strconv.FormatInt(item.MaxSizeGiB, 10)
+	}
+	if item.SizeStepGiB > 0 {
+		out[annotationSizeStepGiB] = strconv.FormatInt(item.SizeStepGiB, 10)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// reconcileTenantCSINodeDaemonSet deploys and upgrades the credential-free grove-csi-node DaemonSet inside tenant kube-system.
 // It strictly runs --mode=node with ZERO GROVE_EDGE_TOKEN or GROVE_EDGE_URL.
 func reconcileTenantCSINodeDaemonSet(ctx context.Context, tClient kubernetes.Interface, clusterID string, cfg SeedAddonConfig) error {
-	if _, err := tClient.AppsV1().DaemonSets(metav1.NamespaceSystem).Get(ctx, "grove-csi-node", metav1.GetOptions{}); err == nil {
-		return nil
-	} else if !apierrors.IsNotFound(err) {
-		return err
-	}
 	privileged := true
 	bidir := corev1.MountPropagationBidirectional
 	dirOrCreate := corev1.HostPathDirectoryOrCreate
@@ -319,6 +451,50 @@ func reconcileTenantCSINodeDaemonSet(ctx context.Context, tClient kubernetes.Int
 		"app.kubernetes.io/name": "grove-csi-node",
 		labelGroveManagedBy:      "grove-edgeagent",
 	}
+	containers := []corev1.Container{
+		{
+			Name:            "grove-csi-node",
+			Image:           cfg.CSIImage,
+			ImagePullPolicy: corev1.PullIfNotPresent,
+			Args: []string{
+				"--mode=node",
+				"--endpoint=unix:///csi/csi.sock",
+				"--cluster-id=" + clusterID,
+				"--node-id=$(NODE_NAME)",
+				"--region=" + cfg.CSIRegion,
+				"--health-addr=127.0.0.1:8091",
+			},
+			Env: []corev1.EnvVar{
+				{
+					Name: "NODE_NAME",
+					ValueFrom: &corev1.EnvVarSource{
+						FieldRef: &corev1.ObjectFieldSelector{FieldPath: "spec.nodeName"},
+					},
+				},
+			},
+			SecurityContext: &corev1.SecurityContext{Privileged: &privileged},
+			VolumeMounts: []corev1.VolumeMount{
+				{Name: "plugin-dir", MountPath: "/csi"},
+				{Name: "kubelet-dir", MountPath: "/var/lib/kubelet", MountPropagation: &bidir},
+				{Name: "device-dir", MountPath: "/dev"},
+				{Name: "grove-meta", MountPath: "/etc/grove", ReadOnly: true},
+			},
+		},
+		{
+			Name:            "node-driver-registrar",
+			Image:           cfg.CSINodeRegistrarImage,
+			ImagePullPolicy: corev1.PullIfNotPresent,
+			Args: []string{
+				"--csi-address=/csi/csi.sock",
+				"--kubelet-registration-path=/var/lib/kubelet/plugins/" + csiDriverName + "/csi.sock",
+			},
+			VolumeMounts: []corev1.VolumeMount{
+				{Name: "plugin-dir", MountPath: "/csi"},
+				{Name: "registration-dir", MountPath: "/registration"},
+			},
+		},
+	}
+	specHash := containersSpecHash(containers)
 	ds := &appsv1.DaemonSet{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "grove-csi-node",
@@ -328,53 +504,16 @@ func reconcileTenantCSINodeDaemonSet(ctx context.Context, tClient kubernetes.Int
 		Spec: appsv1.DaemonSetSpec{
 			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app.kubernetes.io/name": "grove-csi-node"}},
 			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: labels},
+				ObjectMeta: metav1.ObjectMeta{
+					Labels: labels,
+					Annotations: map[string]string{
+						annotationSpecHash: specHash,
+					},
+				},
 				Spec: corev1.PodSpec{
 					HostNetwork: true,
 					Tolerations: []corev1.Toleration{{Operator: corev1.TolerationOpExists}},
-					Containers: []corev1.Container{
-						{
-							Name:            "grove-csi-node",
-							Image:           cfg.CSIImage,
-							ImagePullPolicy: corev1.PullIfNotPresent,
-							Args: []string{
-								"--mode=node",
-								"--endpoint=unix:///csi/csi.sock",
-								"--cluster-id=" + clusterID,
-								"--node-id=$(NODE_NAME)",
-								"--region=" + cfg.CSIRegion,
-								"--health-addr=127.0.0.1:8091",
-							},
-							Env: []corev1.EnvVar{
-								{
-									Name: "NODE_NAME",
-									ValueFrom: &corev1.EnvVarSource{
-										FieldRef: &corev1.ObjectFieldSelector{FieldPath: "spec.nodeName"},
-									},
-								},
-							},
-							SecurityContext: &corev1.SecurityContext{Privileged: &privileged},
-							VolumeMounts: []corev1.VolumeMount{
-								{Name: "plugin-dir", MountPath: "/csi"},
-								{Name: "kubelet-dir", MountPath: "/var/lib/kubelet", MountPropagation: &bidir},
-								{Name: "device-dir", MountPath: "/dev"},
-								{Name: "grove-meta", MountPath: "/etc/grove", ReadOnly: true},
-							},
-						},
-						{
-							Name:            "node-driver-registrar",
-							Image:           cfg.CSINodeRegistrarImage,
-							ImagePullPolicy: corev1.PullIfNotPresent,
-							Args: []string{
-								"--csi-address=/csi/csi.sock",
-								"--kubelet-registration-path=/var/lib/kubelet/plugins/" + csiDriverName + "/csi.sock",
-							},
-							VolumeMounts: []corev1.VolumeMount{
-								{Name: "plugin-dir", MountPath: "/csi"},
-								{Name: "registration-dir", MountPath: "/registration"},
-							},
-						},
-					},
+					Containers:  containers,
 					Volumes: []corev1.Volume{
 						{
 							Name: "plugin-dir",
@@ -425,6 +564,19 @@ func reconcileTenantCSINodeDaemonSet(ctx context.Context, tClient kubernetes.Int
 				},
 			},
 		},
+	}
+	if existing, err := tClient.AppsV1().DaemonSets(metav1.NamespaceSystem).Get(ctx, "grove-csi-node", metav1.GetOptions{}); err == nil {
+		if existing.Spec.Template.Annotations[annotationSpecHash] == specHash &&
+			containersSpecHash(existing.Spec.Template.Spec.Containers) == specHash {
+			return nil
+		}
+		upd := existing.DeepCopy()
+		upd.Spec = ds.Spec
+		upd.Spec.Selector = existing.Spec.Selector
+		_, updErr := tClient.AppsV1().DaemonSets(metav1.NamespaceSystem).Update(ctx, upd, metav1.UpdateOptions{})
+		return updErr
+	} else if !apierrors.IsNotFound(err) {
+		return err
 	}
 	_, err := tClient.AppsV1().DaemonSets(metav1.NamespaceSystem).Create(ctx, ds, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
@@ -635,6 +787,7 @@ func (k *KamajiDriver) reconcileSeedCSIControllerDeployment(ctx context.Context,
 	if isHA {
 		podSpec.TopologySpreadConstraints = haHostSpreadConstraints(matchLabels)
 	}
+	specHash := containersSpecHash(podSpec.Containers)
 	dep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "grove-csi-controller",
@@ -651,6 +804,7 @@ func (k *KamajiDriver) reconcileSeedCSIControllerDeployment(ctx context.Context,
 						annotationEdgeAuthHash:   authHash,
 						annotationHATier:         haTier,
 						annotationCSISpecVersion: csiControllerSpecVersion,
+						annotationSpecHash:       specHash,
 					},
 				},
 				Spec: podSpec,
@@ -661,6 +815,8 @@ func (k *KamajiDriver) reconcileSeedCSIControllerDeployment(ctx context.Context,
 		if existing.Spec.Template.Annotations[annotationEdgeAuthHash] == authHash &&
 			existing.Spec.Template.Annotations[annotationHATier] == haTier &&
 			existing.Spec.Template.Annotations[annotationCSISpecVersion] == csiControllerSpecVersion &&
+			existing.Spec.Template.Annotations[annotationSpecHash] == specHash &&
+			containersSpecHash(existing.Spec.Template.Spec.Containers) == specHash &&
 			existing.Spec.Replicas != nil && *existing.Spec.Replicas == replicas {
 			return nil
 		}
@@ -755,6 +911,7 @@ func (k *KamajiDriver) reconcileSeedCCMDeployment(ctx context.Context, ns, clust
 	if isHA {
 		podSpec.TopologySpreadConstraints = haHostSpreadConstraints(matchLabels)
 	}
+	ccmSpecHash := containersSpecHash(podSpec.Containers)
 	dep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "grove-ccm",
@@ -770,6 +927,7 @@ func (k *KamajiDriver) reconcileSeedCCMDeployment(ctx context.Context, ns, clust
 					Annotations: map[string]string{
 						annotationEdgeAuthHash: authHash,
 						annotationHATier:       haTier,
+						annotationSpecHash:     ccmSpecHash,
 					},
 				},
 				Spec: podSpec,
@@ -779,6 +937,8 @@ func (k *KamajiDriver) reconcileSeedCCMDeployment(ctx context.Context, ns, clust
 	if existing, err := k.seedKube.AppsV1().Deployments(ns).Get(ctx, "grove-ccm", metav1.GetOptions{}); err == nil {
 		if existing.Spec.Template.Annotations[annotationEdgeAuthHash] == authHash &&
 			existing.Spec.Template.Annotations[annotationHATier] == haTier &&
+			existing.Spec.Template.Annotations[annotationSpecHash] == ccmSpecHash &&
+			containersSpecHash(existing.Spec.Template.Spec.Containers) == ccmSpecHash &&
 			existing.Spec.Replicas != nil && *existing.Spec.Replicas == replicas {
 			return nil
 		}
@@ -828,43 +988,85 @@ func reconcileTenantMetricsServer(ctx context.Context, tClient kubernetes.Interf
 			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "extension-apiserver-authentication-reader"},
 		}, metav1.CreateOptions{})
 		replicas := int32(1)
+		msContainers := []corev1.Container{
+			{
+				Name:            "metrics-server",
+				Image:           image,
+				ImagePullPolicy: corev1.PullIfNotPresent,
+				Args: []string{
+					"--cert-dir=/tmp",
+					"--secure-port=10250",
+					"--kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname",
+					"--kubelet-use-node-status-port",
+					"--kubelet-insecure-tls",
+					"--metric-resolution=15s",
+				},
+				Ports: []corev1.ContainerPort{{Name: "https", ContainerPort: 10250}},
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("50m"),
+						corev1.ResourceMemory: resource.MustParse("64Mi"),
+					},
+				},
+			},
+		}
+		msSpecHash := containersSpecHash(msContainers)
 		dep := &appsv1.Deployment{
 			ObjectMeta: metav1.ObjectMeta{Name: "metrics-server", Namespace: metav1.NamespaceSystem, Labels: labels},
 			Spec: appsv1.DeploymentSpec{
 				Replicas: &replicas,
 				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "metrics-server"}},
 				Template: corev1.PodTemplateSpec{
-					ObjectMeta: metav1.ObjectMeta{Labels: labels},
+					ObjectMeta: metav1.ObjectMeta{
+						Labels:      labels,
+						Annotations: map[string]string{annotationSpecHash: msSpecHash},
+					},
 					Spec: corev1.PodSpec{
 						ServiceAccountName: "metrics-server",
-						Containers: []corev1.Container{
-							{
-								Name:            "metrics-server",
-								Image:           image,
-								ImagePullPolicy: corev1.PullIfNotPresent,
-								Args: []string{
-									"--cert-dir=/tmp",
-									"--secure-port=10250",
-									"--kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname",
-									"--kubelet-use-node-status-port",
-									"--kubelet-insecure-tls",
-									"--metric-resolution=15s",
-								},
-								Ports: []corev1.ContainerPort{{Name: "https", ContainerPort: 10250}},
-								Resources: corev1.ResourceRequirements{
-									Requests: corev1.ResourceList{
-										corev1.ResourceCPU:    resource.MustParse("50m"),
-										corev1.ResourceMemory: resource.MustParse("64Mi"),
-									},
-								},
-							},
-						},
+						Containers:         msContainers,
 					},
 				},
 			},
 		}
 		if _, cErr := tClient.AppsV1().Deployments(metav1.NamespaceSystem).Create(ctx, dep, metav1.CreateOptions{}); cErr != nil && !apierrors.IsAlreadyExists(cErr) {
 			return cErr
+		}
+	} else if err == nil {
+		// Auto-upgrade metrics-server when its configured container image changes.
+		msContainers := []corev1.Container{
+			{
+				Name:            "metrics-server",
+				Image:           image,
+				ImagePullPolicy: corev1.PullIfNotPresent,
+				Args: []string{
+					"--cert-dir=/tmp",
+					"--secure-port=10250",
+					"--kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname",
+					"--kubelet-use-node-status-port",
+					"--kubelet-insecure-tls",
+					"--metric-resolution=15s",
+				},
+				Ports: []corev1.ContainerPort{{Name: "https", ContainerPort: 10250}},
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("50m"),
+						corev1.ResourceMemory: resource.MustParse("64Mi"),
+					},
+				},
+			},
+		}
+		msSpecHash := containersSpecHash(msContainers)
+		if existing, gErr := tClient.AppsV1().Deployments(metav1.NamespaceSystem).Get(ctx, "metrics-server", metav1.GetOptions{}); gErr == nil {
+			if existing.Spec.Template.Annotations[annotationSpecHash] != msSpecHash ||
+				containersSpecHash(existing.Spec.Template.Spec.Containers) != msSpecHash {
+				upd := existing.DeepCopy()
+				if upd.Spec.Template.Annotations == nil {
+					upd.Spec.Template.Annotations = map[string]string{}
+				}
+				upd.Spec.Template.Annotations[annotationSpecHash] = msSpecHash
+				upd.Spec.Template.Spec.Containers = msContainers
+				_, _ = tClient.AppsV1().Deployments(metav1.NamespaceSystem).Update(ctx, upd, metav1.UpdateOptions{})
+			}
 		}
 	}
 	if _, err := tClient.CoreV1().Services(metav1.NamespaceSystem).Get(ctx, "metrics-server", metav1.GetOptions{}); apierrors.IsNotFound(err) {

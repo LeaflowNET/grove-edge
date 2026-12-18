@@ -71,12 +71,16 @@ func NewController(clusterID string, edge edgev1connect.EdgeControlServiceClient
 
 // CreateVolume idempotently provisions a Compute-leased block volume via Grove EdgeControlService.
 func (c *Controller) CreateVolume(ctx context.Context, in CreateVolumeParams) (*ProvisionedVolume, error) {
+	sizeGiB := in.SizeGiB
+	if sizeGiB <= 0 && strings.TrimSpace(in.SourceSnapshotID) == "" {
+		sizeGiB = 1
+	}
 	req := &edgev1.ProvisionClusterVolumeRequest{
 		ClusterId:          c.clusterID,
 		CsiVolumeName:      strings.TrimSpace(in.Name),
 		AvailabilityZoneId: strings.TrimSpace(in.AvailabilityZoneID),
 		VolumeTypeId:       strings.TrimSpace(in.VolumeTypeID),
-		SizeGib:            max(in.SizeGiB, 1),
+		SizeGib:            sizeGiB,
 	}
 	if strings.TrimSpace(in.PVCNamespace) != "" {
 		ns := strings.TrimSpace(in.PVCNamespace)

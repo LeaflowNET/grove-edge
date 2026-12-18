@@ -189,12 +189,14 @@ func (s *Server) CreateVolume(ctx context.Context, req *csipb.CreateVolumeReques
 	azID := pickRequestedAZ(req.GetAccessibilityRequirements(), params, s.cfg.DefaultAvailabilityZoneID)
 	volTypeID := strings.TrimSpace(params["volumeTypeId"])
 	if volTypeID == "" {
+		volTypeID = strings.TrimSpace(params["volumeTypeName"])
+	}
+	if volTypeID == "" {
 		volTypeID = strings.TrimSpace(params["type"])
 	}
 	if volTypeID == "" {
 		volTypeID = strings.TrimSpace(s.cfg.DefaultVolumeTypeID)
 	}
-	sizeGiB := bytesToGiBCeil(req.GetCapacityRange().GetRequiredBytes())
 
 	var sourceSnapshotID string
 	if src := req.GetVolumeContentSource(); src != nil {
@@ -206,6 +208,11 @@ func (s *Server) CreateVolume(ctx context.Context, req *csipb.CreateVolumeReques
 		} else if src.GetVolume() != nil {
 			return nil, status.Error(codes.InvalidArgument, "direct volume cloning without a snapshot is not supported")
 		}
+	}
+
+	sizeGiB, err := requestedSizeGiB(req.GetCapacityRange(), sourceSnapshotID != "")
+	if err != nil {
+		return nil, err
 	}
 
 	out, err := s.ctrl.CreateVolume(ctx, CreateVolumeParams{
@@ -259,7 +266,7 @@ func (s *Server) DeleteVolume(ctx context.Context, req *csipb.DeleteVolumeReques
 		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
 	}
 	if err := s.ctrl.DeleteVolume(ctx, volID); err != nil {
-		return nil, status.Errorf(codes.Internal, "delete grove cluster volume: %v", err)
+		return nil, mapConnectToCSIError("delete grove cluster volume", err)
 	}
 	return &csipb.DeleteVolumeResponse{}, nil
 }
@@ -281,7 +288,7 @@ func (s *Server) ControllerPublishVolume(ctx context.Context, req *csipb.Control
 	}
 	serial, err := s.ctrl.PublishVolume(ctx, volID, nodeID)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "attach grove cluster volume: %v", err)
+		return nil, mapConnectToCSIError("attach grove cluster volume", err)
 	}
 	return &csipb.ControllerPublishVolumeResponse{
 		PublishContext: map[string]string{
@@ -300,7 +307,7 @@ func (s *Server) ControllerUnpublishVolume(ctx context.Context, req *csipb.Contr
 		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
 	}
 	if err := s.ctrl.UnpublishVolume(ctx, volID, nodeID); err != nil {
-		return nil, status.Errorf(codes.Internal, "detach grove cluster volume: %v", err)
+		return nil, mapConnectToCSIError("detach grove cluster volume", err)
 	}
 	return &csipb.ControllerUnpublishVolumeResponse{}, nil
 }
@@ -419,14 +426,24 @@ func mapConnectToCSIError(op string, err error) error {
 	switch connect.CodeOf(err) {
 	case connect.CodeInvalidArgument:
 		return status.Errorf(codes.InvalidArgument, "%s: %v", op, err)
+	case connect.CodeOutOfRange:
+		return status.Errorf(codes.OutOfRange, "%s: %v", op, err)
 	case connect.CodeNotFound:
 		return status.Errorf(codes.NotFound, "%s: %v", op, err)
 	case connect.CodeAlreadyExists:
 		return status.Errorf(codes.AlreadyExists, "%s: %v", op, err)
 	case connect.CodeFailedPrecondition:
 		return status.Errorf(codes.FailedPrecondition, "%s: %v", op, err)
+	case connect.CodeResourceExhausted:
+		return status.Errorf(codes.ResourceExhausted, "%s: %v", op, err)
+	case connect.CodePermissionDenied:
+		return status.Errorf(codes.PermissionDenied, "%s: %v", op, err)
+	case connect.CodeUnauthenticated:
+		return status.Errorf(codes.Unauthenticated, "%s: %v", op, err)
 	case connect.CodeAborted:
 		return status.Errorf(codes.Aborted, "%s: %v", op, err)
+	case connect.CodeUnavailable:
+		return status.Errorf(codes.Unavailable, "%s: %v", op, err)
 	case connect.CodeDeadlineExceeded:
 		return status.Errorf(codes.DeadlineExceeded, "%s: %v", op, err)
 	default:
@@ -442,10 +459,13 @@ func (s *Server) ControllerExpandVolume(ctx context.Context, req *csipb.Controll
 	if volID == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
 	}
-	targetGiB := bytesToGiBCeil(req.GetCapacityRange().GetRequiredBytes())
+	targetGiB, err := requestedSizeGiB(req.GetCapacityRange(), false)
+	if err != nil {
+		return nil, err
+	}
 	newGiB, err := s.ctrl.ExpandVolume(ctx, volID, targetGiB)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "expand grove cluster volume: %v", err)
+		return nil, mapConnectToCSIError("expand grove cluster volume", err)
 	}
 	nodeExpansionRequired := true
 	if req.GetVolumeCapability() != nil && req.GetVolumeCapability().GetBlock() != nil {
@@ -670,6 +690,31 @@ func validateVolumeCaps(caps []*csipb.VolumeCapability) error {
 		}
 	}
 	return nil
+}
+
+func requestedSizeGiB(cr *csipb.CapacityRange, allowZero bool) (int64, error) {
+	if cr == nil {
+		if allowZero {
+			return 0, nil
+		}
+		return 1, nil
+	}
+	reqBytes := cr.GetRequiredBytes()
+	limitBytes := cr.GetLimitBytes()
+	if reqBytes < 0 || limitBytes < 0 {
+		return 0, status.Error(codes.InvalidArgument, "capacity_range bytes must be non-negative")
+	}
+	if limitBytes > 0 && reqBytes > limitBytes {
+		return 0, status.Errorf(codes.OutOfRange, "capacity_range.required_bytes (%d) exceeds limit_bytes (%d)", reqBytes, limitBytes)
+	}
+	if reqBytes == 0 && allowZero {
+		return 0, nil
+	}
+	sizeGiB := bytesToGiBCeil(reqBytes)
+	if limitBytes > 0 && sizeGiB*gibBytes > limitBytes {
+		return 0, status.Errorf(codes.OutOfRange, "requested capacity rounded up to %d GiB exceeds capacity_range.limit_bytes (%d bytes)", sizeGiB, limitBytes)
+	}
+	return sizeGiB, nil
 }
 
 func bytesToGiBCeil(bytes int64) int64 {

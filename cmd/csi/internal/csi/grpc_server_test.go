@@ -2,6 +2,7 @@ package csi_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,7 +11,9 @@ import (
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/LeaflowNET/grove-edge/cmd/csi/internal/csi"
@@ -71,13 +74,20 @@ func (f *fakeMounter) VolumeStats(_ string) (csi.VolumeUsage, error) {
 type fakeFullEdgeClient struct {
 	edgev1connect.EdgeControlServiceClient
 	lastSourceSnapID string
+	lastReq          *edgev1.ProvisionClusterVolumeRequest
+	provisionErr     error
+	expandErr        error
 }
 
 func (f *fakeFullEdgeClient) ProvisionClusterVolume(_ context.Context, req *connect.Request[edgev1.ProvisionClusterVolumeRequest]) (*connect.Response[edgev1.ProvisionClusterVolumeResponse], error) {
+	f.lastReq = req.Msg
 	if req.Msg.SourceSnapshotId != nil {
 		f.lastSourceSnapID = *req.Msg.SourceSnapshotId
 	} else {
 		f.lastSourceSnapID = ""
+	}
+	if f.provisionErr != nil {
+		return nil, f.provisionErr
 	}
 	return connect.NewResponse(&edgev1.ProvisionClusterVolumeResponse{
 		ClusterVolumeId:    "gvol_01test",
@@ -135,6 +145,9 @@ func (f *fakeFullEdgeClient) DetachClusterVolume(_ context.Context, _ *connect.R
 }
 
 func (f *fakeFullEdgeClient) ExpandClusterVolume(_ context.Context, req *connect.Request[edgev1.ExpandClusterVolumeRequest]) (*connect.Response[edgev1.ExpandClusterVolumeResponse], error) {
+	if f.expandErr != nil {
+		return nil, f.expandErr
+	}
 	return connect.NewResponse(&edgev1.ExpandClusterVolumeResponse{SizeGib: req.Msg.GetSizeGib()}), nil
 }
 
@@ -339,4 +352,70 @@ func TestCSI_FullGRPCUnixSocketLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	_, err = ctrlClient.DeleteVolume(ctx, &csipb.DeleteVolumeRequest{VolumeId: vol.GetVolumeId()})
 	require.NoError(t, err)
+}
+
+func TestCSI_CapacityRejectionAndDynamicVolumeTypeForwarding(t *testing.T) {
+	ctx := context.Background()
+	fakeEdge := &fakeFullEdgeClient{}
+	ctrl := csi.NewController("gcls_01cap", fakeEdge)
+	srv := csi.NewServer(csi.PluginConfig{
+		Mode:   "controller",
+		Region: "hk-tp-1",
+	}, ctrl, &fakeMounter{staged: map[string]string{}, published: map[string]string{}})
+
+	capMount := []*csipb.VolumeCapability{{
+		AccessType: &csipb.VolumeCapability_Mount{Mount: &csipb.VolumeCapability_MountVolume{FsType: "ext4"}},
+		AccessMode: &csipb.VolumeCapability_AccessMode{Mode: csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+	}}
+
+	// 1. Dynamic OutOfRange rejection from edgeapi (below min_size_gib) must surface as gRPC codes.OutOfRange
+	// with exact size passed through (never silently rounded up).
+	fakeEdge.provisionErr = connect.NewError(connect.CodeOutOfRange, errors.New(`requested volume size 8 GiB is below the minimum 20 GiB for volume type "General Purpose Gen 1"`))
+	_, err := srv.CreateVolume(ctx, &csipb.CreateVolumeRequest{
+		Name:               "pvc-small",
+		CapacityRange:      &csipb.CapacityRange{RequiredBytes: 8 << 30},
+		VolumeCapabilities: capMount,
+		Parameters:         map[string]string{"volumeTypeName": "General Purpose Gen 1"},
+	})
+	require.Error(t, err)
+	require.Equal(t, codes.OutOfRange, status.Code(err))
+	require.Contains(t, err.Error(), "minimum 20 GiB")
+	require.Equal(t, int64(8), fakeEdge.lastReq.GetSizeGib())
+	require.Equal(t, "General Purpose Gen 1", fakeEdge.lastReq.GetVolumeTypeId())
+
+	// 2. Local CapacityRange limit violation must be rejected with codes.OutOfRange before calling edgeapi.
+	fakeEdge.lastReq = nil
+	fakeEdge.provisionErr = nil
+	_, err = srv.CreateVolume(ctx, &csipb.CreateVolumeRequest{
+		Name:               "pvc-over-limit",
+		CapacityRange:      &csipb.CapacityRange{RequiredBytes: 512 << 20, LimitBytes: 512 << 20},
+		VolumeCapabilities: capMount,
+	})
+	require.Error(t, err)
+	require.Equal(t, codes.OutOfRange, status.Code(err))
+	require.Nil(t, fakeEdge.lastReq)
+
+	// 3. Snapshot restore with RequiredBytes=0 forwards SizeGib=0 so edgeapi inherits snapshot size.
+	_, err = srv.CreateVolume(ctx, &csipb.CreateVolumeRequest{
+		Name:               "pvc-snap-default-size",
+		CapacityRange:      &csipb.CapacityRange{RequiredBytes: 0},
+		VolumeCapabilities: capMount,
+		VolumeContentSource: &csipb.VolumeContentSource{
+			Type: &csipb.VolumeContentSource_Snapshot{
+				Snapshot: &csipb.VolumeContentSource_SnapshotSource{SnapshotId: "gsnap_01"},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(0), fakeEdge.lastReq.GetSizeGib())
+
+	// 4. ControllerExpandVolume must map edgeapi CodeOutOfRange -> gRPC codes.OutOfRange (not codes.Internal).
+	fakeEdge.expandErr = connect.NewError(connect.CodeOutOfRange, errors.New("exceeds maximum 256 GiB"))
+	_, err = srv.ControllerExpandVolume(ctx, &csipb.ControllerExpandVolumeRequest{
+		VolumeId:      "gvol_01test",
+		CapacityRange: &csipb.CapacityRange{RequiredBytes: 512 << 30},
+	})
+	require.Error(t, err)
+	require.Equal(t, codes.OutOfRange, status.Code(err))
+	require.Contains(t, err.Error(), "256 GiB")
 }

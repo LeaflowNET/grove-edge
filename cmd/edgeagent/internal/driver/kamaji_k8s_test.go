@@ -576,3 +576,141 @@ func TestKamajiDriver_CiliumENIVPCNativeRoutingAndPodCIDRStamping(t *testing.T) 
 	require.Empty(t, updatedNode.Spec.Taints, "uninitialized taint should be removed once PodCIDR is stamped")
 	require.Equal(t, "10.90.1.42", updatedNode.Status.Addresses[0].Address)
 }
+
+func TestKamajiDriver_DynamicStorageClassesAndAddonAutoUpgrade(t *testing.T) {
+	ctx := context.Background()
+	seedKube := kubefake.NewSimpleClientset()
+	tenantKube := kubefake.NewSimpleClientset()
+	scheme := runtime.NewScheme()
+	seedDyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+		driver.TenantControlPlaneGVR: "TenantControlPlaneList",
+		driver.DataStoreGVR:          "DataStoreList",
+	})
+
+	drv := driver.NewKamajiK8sDriver(
+		t.TempDir(),
+		seedKube,
+		seedDyn,
+		func([]byte) (kubernetes.Interface, error) { return tenantKube, nil },
+	)
+	drv.SetSeedAddonConfig(driver.SeedAddonConfig{
+		EdgeBaseURL:        "https://grove-edge.test",
+		EdgeToken:          "tok_v1",
+		CSIImage:           "ghcr.io/leaflownet/grove-edge/csi:v0.1.2",
+		CCMImage:           "ghcr.io/leaflownet/grove-edge/ccm:v0.1.2",
+		MetricsServerImage: "registry.k8s.io/metrics-server/metrics-server:v0.7.2",
+		CSIRegion:          "hk-tp-1",
+	})
+
+	cid := "gcls_01dynsc"
+	ns := driver.TenantNamespace(cid)
+	desired := &edgev1.DesiredCluster{
+		ClusterId:         cid,
+		DesiredGeneration: 1,
+		KubernetesVersion: "1.37.4",
+		ControlPlaneTier:  typev1.ControlPlaneTier_CONTROL_PLANE_TIER_STANDARD,
+		EtcdDatastoreName: "default",
+		PodCidr:           "10.244.0.0/16",
+		ServiceCidr:       "10.96.0.0/16",
+		ApiServerDomain:   "dynsc.hk-tp-1.grove.test",
+		Addons: []*edgev1.DesiredAddonSpec{
+			{
+				AddonType: "grove_csi",
+				Enabled:   true,
+				ConfigJson: `{"storage_classes":[` +
+					`{"name":"grove-block","volume_type_id":"voltype_gp","volume_type_name":"General Purpose Gen 1","fs_type":"ext4","is_default":true,"min_size_gib":20,"max_size_gib":256,"size_step_gib":1},` +
+					`{"name":"grove-block-high-performance-gen-1","volume_type_id":"voltype_hp","volume_type_name":"High Performance Gen 1","fs_type":"ext4","is_default":false,"min_size_gib":10,"max_size_gib":1024,"size_step_gib":1}` +
+					`]}`,
+			},
+			{AddonType: "grove_ccm", Enabled: true},
+			{AddonType: "metrics_server", Enabled: true},
+		},
+	}
+
+	// First reconcile creates TCP; simulate Ready + admin kubeconfig Secret so addons reconcile.
+	_, err := drv.ReconcileCluster(ctx, desired)
+	require.NoError(t, err)
+	tcpCR, err := seedDyn.Resource(driver.TenantControlPlaneGVR).Namespace(ns).Get(ctx, "apiserver", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.NoError(t, unstructured.SetNestedMap(tcpCR.Object, map[string]any{
+		"kubernetes": map[string]any{"version": map[string]any{"status": "Ready", "version": "v1.37.4"}},
+	}, "status"))
+	_, err = seedDyn.Resource(driver.TenantControlPlaneGVR).Namespace(ns).Update(ctx, tcpCR, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	_, err = seedKube.CoreV1().Secrets(ns).Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "apiserver-admin-kubeconfig", Namespace: ns},
+		Data:       map[string][]byte{"admin.conf": []byte("apiVersion: v1\nkind: Config\n")},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	_, err = drv.ReconcileCluster(ctx, desired)
+	require.NoError(t, err)
+
+	// 1. Both dynamic StorageClasses exist with metadata annotations from Compute.
+	scDef, err := tenantKube.StorageV1().StorageClasses().Get(ctx, "grove-block", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, "voltype_gp", scDef.Parameters["volumeTypeId"])
+	require.Equal(t, "General Purpose Gen 1", scDef.Parameters["volumeTypeName"])
+	require.Equal(t, "true", scDef.Annotations["storageclass.kubernetes.io/is-default-class"])
+	require.Equal(t, "20", scDef.Annotations["grove.leaflow.io/min-size-gib"])
+	require.Equal(t, "256", scDef.Annotations["grove.leaflow.io/max-size-gib"])
+
+	scHP, err := tenantKube.StorageV1().StorageClasses().Get(ctx, "grove-block-high-performance-gen-1", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, "voltype_hp", scHP.Parameters["volumeTypeId"])
+	require.Equal(t, "", scHP.Annotations["storageclass.kubernetes.io/is-default-class"])
+	require.Equal(t, "10", scHP.Annotations["grove.leaflow.io/min-size-gib"])
+
+	// Tenant flips is-default-class off grove-block; later Compute updates min_size_gib to 10 & adds a 3rd tier.
+	scDef.Annotations["storageclass.kubernetes.io/is-default-class"] = "false"
+	_, err = tenantKube.StorageV1().StorageClasses().Update(ctx, scDef, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	desired.Addons[0].ConfigJson = `{"storage_classes":[` +
+		`{"name":"grove-block","volume_type_id":"voltype_gp","volume_type_name":"General Purpose Gen 1","fs_type":"ext4","is_default":true,"min_size_gib":10,"max_size_gib":512,"size_step_gib":1},` +
+		`{"name":"grove-block-high-performance-gen-1","volume_type_id":"voltype_hp","volume_type_name":"High Performance Gen 1","fs_type":"ext4","is_default":false,"min_size_gib":10,"max_size_gib":1024,"size_step_gib":1},` +
+		`{"name":"grove-block-ultra-nvme","volume_type_id":"voltype_nvme","volume_type_name":"Ultra NVMe","fs_type":"ext4","is_default":false,"min_size_gib":50,"max_size_gib":4096,"size_step_gib":10}` +
+		`]}`
+
+	// 2. Bump CSI/CCM/metrics-server images on Seed edgeagent and reconcile existing cluster.
+	drv.SetSeedAddonConfig(driver.SeedAddonConfig{
+		EdgeBaseURL:        "https://grove-edge.test",
+		EdgeToken:          "tok_v1",
+		CSIImage:           "ghcr.io/leaflownet/grove-edge/csi:v0.1.3",
+		CCMImage:           "ghcr.io/leaflownet/grove-edge/ccm:v0.1.3",
+		MetricsServerImage: "registry.k8s.io/metrics-server/metrics-server:v0.7.3",
+		CSIRegion:          "hk-tp-1",
+	})
+	_, err = drv.ReconcileCluster(ctx, desired)
+	require.NoError(t, err)
+
+	// StorageClass metadata refreshed without clobbering tenant's is-default-class override, and new tier auto-created!
+	scDefAfter, err := tenantKube.StorageV1().StorageClasses().Get(ctx, "grove-block", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, "false", scDefAfter.Annotations["storageclass.kubernetes.io/is-default-class"], "must preserve tenant default-class override")
+	require.Equal(t, "10", scDefAfter.Annotations["grove.leaflow.io/min-size-gib"])
+	require.Equal(t, "512", scDefAfter.Annotations["grove.leaflow.io/max-size-gib"])
+
+	scNVMe, err := tenantKube.StorageV1().StorageClasses().Get(ctx, "grove-block-ultra-nvme", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, "voltype_nvme", scNVMe.Parameters["volumeTypeId"])
+	require.Equal(t, "50", scNVMe.Annotations["grove.leaflow.io/min-size-gib"])
+	require.Equal(t, "10", scNVMe.Annotations["grove.leaflow.io/size-step-gib"])
+
+	// All managed workloads automatically rolled to v0.1.3 / v0.7.3!
+	csiNodeDS, err := tenantKube.AppsV1().DaemonSets(metav1.NamespaceSystem).Get(ctx, "grove-csi-node", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, "ghcr.io/leaflownet/grove-edge/csi:v0.1.3", csiNodeDS.Spec.Template.Spec.Containers[0].Image)
+
+	csiCtrlDep, err := seedKube.AppsV1().Deployments(ns).Get(ctx, "grove-csi-controller", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, "ghcr.io/leaflownet/grove-edge/csi:v0.1.3", csiCtrlDep.Spec.Template.Spec.Containers[0].Image)
+
+	ccmDep, err := seedKube.AppsV1().Deployments(ns).Get(ctx, "grove-ccm", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, "ghcr.io/leaflownet/grove-edge/ccm:v0.1.3", ccmDep.Spec.Template.Spec.Containers[0].Image)
+
+	msDep, err := tenantKube.AppsV1().Deployments(metav1.NamespaceSystem).Get(ctx, "metrics-server", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, "registry.k8s.io/metrics-server/metrics-server:v0.7.3", msDep.Spec.Template.Spec.Containers[0].Image)
+}
