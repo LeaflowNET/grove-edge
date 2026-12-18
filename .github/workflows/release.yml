@@ -76,8 +76,8 @@ jobs:
           build-args: |
             CMD=${{ matrix.cmd }}
           tags: |
-            ghcr.io/${{ steps.meta.outputs.repo_lower }}/grove-${{ matrix.cmd }}:${{ steps.meta.outputs.tag }}
-            ghcr.io/${{ steps.meta.outputs.repo_lower }}/grove-${{ matrix.cmd }}:latest
+            ghcr.io/${{ steps.meta.outputs.repo_lower }}/grove-edge/${{ matrix.cmd }}:${{ steps.meta.outputs.tag }}
+            ghcr.io/${{ steps.meta.outputs.repo_lower }}/grove-edge/${{ matrix.cmd }}:latest
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
