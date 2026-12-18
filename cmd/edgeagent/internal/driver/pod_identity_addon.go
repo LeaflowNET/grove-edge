@@ -23,7 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
 
-	edgev1 "leafdev.top/leaflowapis/sdk-go/leaflow/grove/edge/v1"
+	edgev1 "github.com/LeaflowNET/grove-edge/api/leaflow/grove/edge/v1"
 )
 
 const (

@@ -13,9 +13,9 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"leafdev.top/leaflow/grove-edge/cmd/csi/internal/csi"
-	edgev1 "leafdev.top/leaflowapis/sdk-go/leaflow/grove/edge/v1"
-	"leafdev.top/leaflowapis/sdk-go/leaflow/grove/edge/v1/edgev1connect"
+	"github.com/LeaflowNET/grove-edge/cmd/csi/internal/csi"
+	edgev1 "github.com/LeaflowNET/grove-edge/api/leaflow/grove/edge/v1"
+	"github.com/LeaflowNET/grove-edge/api/leaflow/grove/edge/v1/edgev1connect"
 )
 
 type fakeMounter struct {

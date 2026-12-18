@@ -1,4 +1,4 @@
-module leafdev.top/leaflow/grove-edge
+module github.com/LeaflowNET/grove-edge
 
 go 1.27.4
 
@@ -11,14 +11,10 @@ require (
 	k8s.io/api v0.32.3
 	k8s.io/apimachinery v0.32.3
 	k8s.io/client-go v0.32.3
-	leafdev.top/leaflow/kit v0.55.0
-	leafdev.top/leaflowapis/sdk-go v1.161.0
 	sigs.k8s.io/yaml v1.4.0
 )
 
 require (
-	connectrpc.com/grpchealth v1.5.0 // indirect
-	connectrpc.com/grpcreflect v1.3.1 // indirect
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
 	github.com/emicklei/go-restful/v3 v3.11.0 // indirect
 	github.com/fxamacker/cbor/v2 v2.7.0 // indirect

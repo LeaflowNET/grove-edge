@@ -19,8 +19,8 @@ import (
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
-	"leafdev.top/leaflow/grove-edge/cmd/edgeagent/internal/driver"
-	edgev1 "leafdev.top/leaflowapis/sdk-go/leaflow/grove/edge/v1"
+	"github.com/LeaflowNET/grove-edge/cmd/edgeagent/internal/driver"
+	edgev1 "github.com/LeaflowNET/grove-edge/api/leaflow/grove/edge/v1"
 )
 
 func setupSeedAndTenantForDrain(t *testing.T, clusterID string, tenantObjects ...runtime.Object) (*driver.KamajiDriver, *kubefake.Clientset, *kubefake.Clientset, *dynamicfake.FakeDynamicClient) {

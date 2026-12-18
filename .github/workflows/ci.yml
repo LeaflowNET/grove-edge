@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Verify no local replace directives
+        run: |
+          if grep -qE '^[[:space:]]*replace[[:space:]]' go.mod; then
+            echo "go.mod contains local replace directive" >&2
+            exit 1
+          fi
+      - name: Verify module, vet, test, build
+        run: |
+          go mod verify
+          go vet ./...
+          go test -race -count=1 ./...
+          go build ./cmd/...

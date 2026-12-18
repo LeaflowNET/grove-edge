@@ -6,8 +6,8 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/stretchr/testify/require"
-	edgev1 "leafdev.top/leaflowapis/sdk-go/leaflow/grove/edge/v1"
-	"leafdev.top/leaflowapis/sdk-go/leaflow/grove/edge/v1/edgev1connect"
+	edgev1 "github.com/LeaflowNET/grove-edge/api/leaflow/grove/edge/v1"
+	"github.com/LeaflowNET/grove-edge/api/leaflow/grove/edge/v1/edgev1connect"
 )
 
 type stubCCMEdge struct {

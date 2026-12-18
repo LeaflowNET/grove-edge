@@ -16,8 +16,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"leafdev.top/leaflow/grove-edge/cmd/edgeagent/internal/sni"
-	edgev1 "leafdev.top/leaflowapis/sdk-go/leaflow/grove/edge/v1"
+	"github.com/LeaflowNET/grove-edge/cmd/edgeagent/internal/sni"
+	edgev1 "github.com/LeaflowNET/grove-edge/api/leaflow/grove/edge/v1"
 )
 
 func selfSignedTLSConfig(t *testing.T, dnsName string, ip net.IP) (*tls.Config, *x509.CertPool) {

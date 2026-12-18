@@ -23,15 +23,15 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
-	"leafdev.top/leaflow/grove-edge/cmd/edgeagent/internal/agent"
-	"leafdev.top/leaflow/grove-edge/cmd/edgeagent/internal/driver"
-	"leafdev.top/leaflow/grove-edge/cmd/edgeagent/internal/sni"
-	"leafdev.top/leaflow/kit/logger"
-	edgev1 "leafdev.top/leaflowapis/sdk-go/leaflow/grove/edge/v1"
+	"github.com/LeaflowNET/grove-edge/cmd/edgeagent/internal/agent"
+	"github.com/LeaflowNET/grove-edge/cmd/edgeagent/internal/driver"
+	"github.com/LeaflowNET/grove-edge/cmd/edgeagent/internal/sni"
+	"github.com/LeaflowNET/grove-edge/internal/obs"
+	edgev1 "github.com/LeaflowNET/grove-edge/api/leaflow/grove/edge/v1"
 )
 
 func main() {
-	log := logger.New()
+	log := obs.NewLogger()
 	slog.SetDefault(log)
 
 	edgeURL := flag.String("edge-url", envOr("GROVE_EDGE_URL", "http://grove-edgeapi:8083"), "Central Grove edgeapi URL")

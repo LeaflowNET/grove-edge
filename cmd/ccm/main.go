@@ -20,9 +20,9 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
-	"leafdev.top/leaflow/grove-edge/cmd/ccm/internal/ccm"
-	"leafdev.top/leaflow/kit/rpc"
-	"leafdev.top/leaflowapis/sdk-go/leaflow/grove/edge/v1/edgev1connect"
+	"github.com/LeaflowNET/grove-edge/cmd/ccm/internal/ccm"
+	rpc "github.com/LeaflowNET/grove-edge/internal/rpcclient"
+	"github.com/LeaflowNET/grove-edge/api/leaflow/grove/edge/v1/edgev1connect"
 )
 
 func main() {

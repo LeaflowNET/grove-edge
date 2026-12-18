@@ -17,12 +17,12 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
-	"leafdev.top/leaflow/grove-edge/cmd/podidentity/internal/webhook"
-	"leafdev.top/leaflow/kit/logger"
+	"github.com/LeaflowNET/grove-edge/cmd/podidentity/internal/webhook"
+	"github.com/LeaflowNET/grove-edge/internal/obs"
 )
 
 func main() {
-	log := logger.New()
+	log := obs.NewLogger()
 	slog.SetDefault(log)
 
 	listenAddr := flag.String("listen", envOr("GROVE_POD_IDENTITY_LISTEN", ":8443"), "HTTPS listen address")

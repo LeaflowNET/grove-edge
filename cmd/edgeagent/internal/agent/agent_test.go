@@ -12,9 +12,9 @@ import (
 	"connectrpc.com/connect"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"leafdev.top/leaflow/grove-edge/cmd/edgeagent/internal/driver"
-	edgev1 "leafdev.top/leaflowapis/sdk-go/leaflow/grove/edge/v1"
-	"leafdev.top/leaflowapis/sdk-go/leaflow/grove/edge/v1/edgev1connect"
+	"github.com/LeaflowNET/grove-edge/cmd/edgeagent/internal/driver"
+	edgev1 "github.com/LeaflowNET/grove-edge/api/leaflow/grove/edge/v1"
+	"github.com/LeaflowNET/grove-edge/api/leaflow/grove/edge/v1/edgev1connect"
 )
 
 type fakeEdgeClient struct {

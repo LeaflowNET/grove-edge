@@ -19,9 +19,9 @@ import (
 	"connectrpc.com/connect"
 	"google.golang.org/grpc"
 
-	"leafdev.top/leaflow/grove-edge/cmd/csi/internal/csi"
-	"leafdev.top/leaflow/kit/rpc"
-	"leafdev.top/leaflowapis/sdk-go/leaflow/grove/edge/v1/edgev1connect"
+	"github.com/LeaflowNET/grove-edge/cmd/csi/internal/csi"
+	rpc "github.com/LeaflowNET/grove-edge/internal/rpcclient"
+	"github.com/LeaflowNET/grove-edge/api/leaflow/grove/edge/v1/edgev1connect"
 )
 
 func main() {

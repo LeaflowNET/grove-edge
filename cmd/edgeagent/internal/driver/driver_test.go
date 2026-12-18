@@ -11,8 +11,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
-	edgev1 "leafdev.top/leaflowapis/sdk-go/leaflow/grove/edge/v1"
-	typev1 "leafdev.top/leaflowapis/sdk-go/leaflow/grove/type/v1"
+	edgev1 "github.com/LeaflowNET/grove-edge/api/leaflow/grove/edge/v1"
+	typev1 "github.com/LeaflowNET/grove-edge/api/leaflow/grove/type/v1"
 )
 
 func TestKamajiDriver_RendersTenantControlPlaneManifestWithPrivateVIP(t *testing.T) {

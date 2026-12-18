@@ -17,9 +17,9 @@ import (
 	corelisters "k8s.io/client-go/listers/core/v1"
 	policylisters "k8s.io/client-go/listers/policy/v1"
 
-	edgev1 "leafdev.top/leaflowapis/sdk-go/leaflow/grove/edge/v1"
-	"leafdev.top/leaflowapis/sdk-go/leaflow/grove/edge/v1/edgev1connect"
-	grovetypev1 "leafdev.top/leaflowapis/sdk-go/leaflow/grove/type/v1"
+	edgev1 "github.com/LeaflowNET/grove-edge/api/leaflow/grove/edge/v1"
+	"github.com/LeaflowNET/grove-edge/api/leaflow/grove/edge/v1/edgev1connect"
+	grovetypev1 "github.com/LeaflowNET/grove-edge/api/leaflow/grove/type/v1"
 )
 
 type fakeAutoscalerEdge struct {
