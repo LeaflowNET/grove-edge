@@ -29,8 +29,10 @@ type ServiceLoadBalancerInput struct {
 	Name               string
 	UID                string
 	Mode               string
+	PlatformNetworkID  string
 	Ports              []*edgev1.LoadBalancerPortSpec
 	BackendPlatformIPs []string
+	ReadyNodeNames     []string
 	AllowedSourceCIDRs []string
 	ProxyProtocol      bool
 }
@@ -81,17 +83,23 @@ func (c *Controller) ReconcileLoadBalancer(ctx context.Context, in ServiceLoadBa
 	if mode == "" {
 		mode = "l4_tcp"
 	}
-	resp, err := c.edge.SyncLoadBalancer(ctx, connect.NewRequest(&edgev1.SyncLoadBalancerRequest{
-		ClusterId:          c.clusterID,
-		ServiceNamespace:   in.Namespace,
-		ServiceName:        in.Name,
-		ServiceUid:         in.UID,
-		Mode:               mode,
-		Ports:              in.Ports,
-		BackendPlatformIps: in.BackendPlatformIPs,
-		AllowedSourceCidrs: in.AllowedSourceCIDRs,
-		ProxyProtocol:      in.ProxyProtocol,
-	}))
+	req := &edgev1.SyncLoadBalancerRequest{
+		ClusterId:                   c.clusterID,
+		ServiceNamespace:            in.Namespace,
+		ServiceName:                 in.Name,
+		ServiceUid:                  in.UID,
+		Mode:                        mode,
+		Ports:                       in.Ports,
+		BackendPlatformIps:          in.BackendPlatformIPs,
+		ReadyNodeNames:              in.ReadyNodeNames,
+		ReadyNodeNamesAuthoritative: true,
+		AllowedSourceCidrs:          in.AllowedSourceCIDRs,
+		ProxyProtocol:               in.ProxyProtocol,
+	}
+	if pnet := strings.TrimSpace(in.PlatformNetworkID); pnet != "" {
+		req.PlatformNetworkId = &pnet
+	}
+	resp, err := c.edge.SyncLoadBalancer(ctx, connect.NewRequest(req))
 	if err != nil {
 		return "", nil, err
 	}

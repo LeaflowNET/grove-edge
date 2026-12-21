@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/stretchr/testify/require"
@@ -158,4 +159,123 @@ func TestCCMRunner_NodeInitializationDeadNodeGCAndLoadBalancerSync(t *testing.T)
 	require.NoError(t, err)
 	require.NotContains(t, svcAfter.Finalizers, ccm.LoadBalancerFinalizer)
 	require.Equal(t, []string{"svc-uid-123"}, edgeSrv.deletedLBUIDs)
+}
+
+func TestCCMRunner_PlatformNetworkAnnotationReadyNodesAndNodeChangeRequeue(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	edgeSrv := &fakeCCMEdgeServer{
+		existingNodes: map[string]*edgev1.VerifyNodeInstanceResponse{
+			"edge-01": {Exists: true, Running: true, NodeId: "gnode_01", ProviderId: "grove://gcls_01/gnode_01"},
+			"edge-02": {Exists: true, Running: true, NodeId: "gnode_02", ProviderId: "grove://gcls_01/gnode_02"},
+			"edge-03": {Exists: true, Running: true, NodeId: "gnode_03", ProviderId: "grove://gcls_01/gnode_03"},
+		},
+	}
+	mux := http.NewServeMux()
+	path, handler := edgev1connect.NewEdgeControlServiceHandler(edgeSrv)
+	mux.Handle(path, handler)
+	httpSrv := httptest.NewServer(mux)
+	t.Cleanup(httpSrv.Close)
+
+	edgeClient := edgev1connect.NewEdgeControlServiceClient(httpSrv.Client(), httpSrv.URL)
+	ctrl := ccm.NewController("gcls_01", edgeClient)
+
+	kube := kubefake.NewSimpleClientset(
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "edge-01"},
+			Status: corev1.NodeStatus{
+				Addresses:  []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.202.0.101"}},
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "edge-02"},
+			Status: corev1.NodeStatus{
+				Addresses:  []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.202.0.102"}},
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "edge-03"},
+			Spec:       corev1.NodeSpec{Unschedulable: true},
+			Status: corev1.NodeStatus{
+				Addresses:  []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.202.0.103"}},
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "sandbox-edge",
+				Namespace: "sandbox",
+				UID:       types.UID("svc-uid-pnet"),
+				Annotations: map[string]string{
+					ccm.AnnotationLBMode:            "public",
+					ccm.AnnotationPlatformNetworkID: "platformnetwork_01edge",
+				},
+			},
+			Spec: corev1.ServiceSpec{
+				Type: corev1.ServiceTypeLoadBalancer,
+				Ports: []corev1.ServicePort{
+					{Name: "https", Protocol: corev1.ProtocolTCP, Port: 443, NodePort: 30443, TargetPort: intstr.FromInt(443)},
+				},
+			},
+		},
+	)
+
+	runner := ccm.NewRunner(ctrl, kube, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	// 1. Direct SyncService forwards platform_network_id and only Ready && !Unschedulable node names.
+	require.NoError(t, runner.SyncService(ctx, "sandbox", "sandbox-edge"))
+	edgeSrv.mu.Lock()
+	require.Len(t, edgeSrv.syncedLBReqs, 1)
+	require.Equal(t, "platformnetwork_01edge", edgeSrv.syncedLBReqs[0].GetPlatformNetworkId())
+	require.Equal(t, []string{"edge-01", "edge-02"}, edgeSrv.syncedLBReqs[0].GetReadyNodeNames())
+	require.True(t, edgeSrv.syncedLBReqs[0].GetReadyNodeNamesAuthoritative())
+	edgeSrv.mu.Unlock()
+
+	// 2. Node update filter: routine heartbeat changes MUST NOT trigger requeue; Ready/Unschedulable flips MUST.
+	nOld := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "edge-01", ResourceVersion: "1"},
+		Status:     corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+	}
+	nHeartbeat := nOld.DeepCopy()
+	nHeartbeat.ResourceVersion = "2"
+	require.False(t, ccm.ShouldRequeueLoadBalancersForNodeUpdate(nOld, nHeartbeat))
+
+	nNotReady := nOld.DeepCopy()
+	nNotReady.Status.Conditions[0].Status = corev1.ConditionFalse
+	require.True(t, ccm.ShouldRequeueLoadBalancersForNodeUpdate(nOld, nNotReady))
+
+	nCordoned := nOld.DeepCopy()
+	nCordoned.Spec.Unschedulable = true
+	require.True(t, ccm.ShouldRequeueLoadBalancersForNodeUpdate(nOld, nCordoned))
+
+	// 3. Live Informer loop: cordoning edge-02 triggers immediate LoadBalancer re-sync with only ["edge-01"].
+	done := make(chan error, 1)
+	go func() {
+		done <- runner.Run(ctx)
+	}()
+
+	require.Eventually(t, func() bool {
+		edgeSrv.mu.Lock()
+		defer edgeSrv.mu.Unlock()
+		return len(edgeSrv.syncedLBReqs) >= 2
+	}, 5*time.Second, 50*time.Millisecond)
+
+	node2, err := kube.CoreV1().Nodes().Get(ctx, "edge-02", metav1.GetOptions{})
+	require.NoError(t, err)
+	node2.Spec.Unschedulable = true
+	_, err = kube.CoreV1().Nodes().Update(ctx, node2, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		edgeSrv.mu.Lock()
+		defer edgeSrv.mu.Unlock()
+		last := edgeSrv.syncedLBReqs[len(edgeSrv.syncedLBReqs)-1]
+		return len(last.GetReadyNodeNames()) == 1 && last.GetReadyNodeNames()[0] == "edge-01"
+	}, 5*time.Second, 50*time.Millisecond)
+
+	cancel()
+	require.NoError(t, <-done)
 }

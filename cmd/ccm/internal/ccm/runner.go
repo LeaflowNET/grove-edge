@@ -13,6 +13,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -24,12 +25,13 @@ import (
 )
 
 const (
-	LoadBalancerFinalizer    = "grove.leaflow.io/load-balancer-cleanup"
-	CloudUninitializedTaint  = "node.cloudprovider.kubernetes.io/uninitialized"
-	AnnotationLBMode         = "grove.leaflow.io/lb-mode"
-	AnnotationLBModeAlt      = "grove.leaflow.io/load-balancer-mode"
-	AnnotationProxyProtocol  = "grove.leaflow.io/proxy-protocol"
-	AnnotationPlatformIP     = "grove.leaflow.io/platform-ip"
+	LoadBalancerFinalizer       = "grove.leaflow.io/load-balancer-cleanup"
+	CloudUninitializedTaint     = "node.cloudprovider.kubernetes.io/uninitialized"
+	AnnotationLBMode            = "grove.leaflow.io/lb-mode"
+	AnnotationLBModeAlt         = "grove.leaflow.io/load-balancer-mode"
+	AnnotationPlatformNetworkID = "grove.leaflow.io/platform-network-id"
+	AnnotationProxyProtocol     = "grove.leaflow.io/proxy-protocol"
+	AnnotationPlatformIP        = "grove.leaflow.io/platform-ip"
 )
 
 // LoadClusterRESTConfig loads the target tenant Kubernetes REST config from kubeconfigPath
@@ -81,6 +83,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	pdbInformer := factory.Policy().V1().PodDisruptionBudgets().Informer()
 
 	nodeLister := factory.Core().V1().Nodes().Lister()
+	svcLister := factory.Core().V1().Services().Lister()
 	podLister := factory.Core().V1().Pods().Lister()
 	pdbLister := factory.Policy().V1().PodDisruptionBudgets().Lister()
 
@@ -94,10 +97,34 @@ func (r *Runner) Run(ctx context.Context) error {
 			q.Add(key)
 		}
 	}
+	enqueueAllLoadBalancerServices := func() {
+		svcs, listErr := svcLister.List(labels.Everything())
+		if listErr != nil {
+			return
+		}
+		for _, svc := range svcs {
+			if svc.Spec.Type == corev1.ServiceTypeLoadBalancer {
+				enqueueKey(svcQueue, svc)
+			}
+		}
+	}
 
 	if _, err := nodeInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    func(obj any) { enqueueKey(nodeQueue, obj) },
-		UpdateFunc: func(_, newObj any) { enqueueKey(nodeQueue, newObj) },
+		AddFunc: func(obj any) {
+			enqueueKey(nodeQueue, obj)
+			if nodeInformer.HasSynced() {
+				enqueueAllLoadBalancerServices()
+			}
+		},
+		UpdateFunc: func(oldObj, newObj any) {
+			enqueueKey(nodeQueue, newObj)
+			if ShouldRequeueLoadBalancersForNodeUpdate(oldObj, newObj) {
+				enqueueAllLoadBalancerServices()
+			}
+		},
+		DeleteFunc: func(obj any) {
+			enqueueAllLoadBalancerServices()
+		},
 	}); err != nil {
 		return err
 	}
@@ -288,7 +315,7 @@ func (r *Runner) SyncService(ctx context.Context, namespace, name string) error 
 		svc = saved
 	}
 
-	backends, err := r.collectReadyBackendIPs(ctx)
+	backends, readyNodeNames, err := r.collectReadyBackendNodes(ctx)
 	if err != nil {
 		return err
 	}
@@ -312,6 +339,7 @@ func (r *Runner) SyncService(ctx context.Context, namespace, name string) error 
 	if mode == "" {
 		mode = "public"
 	}
+	platformNetID := strings.TrimSpace(svc.Annotations[AnnotationPlatformNetworkID])
 	proxyProto := strings.EqualFold(strings.TrimSpace(svc.Annotations[AnnotationProxyProtocol]), "true")
 
 	extAddr, _, err := r.ctrl.ReconcileLoadBalancer(ctx, ServiceLoadBalancerInput{
@@ -319,8 +347,10 @@ func (r *Runner) SyncService(ctx context.Context, namespace, name string) error 
 		Name:               svc.Name,
 		UID:                string(svc.UID),
 		Mode:               mode,
+		PlatformNetworkID:  platformNetID,
 		Ports:              ports,
 		BackendPlatformIPs: backends,
+		ReadyNodeNames:     readyNodeNames,
 		AllowedSourceCIDRs: svc.Spec.LoadBalancerSourceRanges,
 		ProxyProtocol:      proxyProto,
 	})
@@ -349,18 +379,33 @@ func (r *Runner) SyncService(ctx context.Context, namespace, name string) error 
 	return err
 }
 
-func (r *Runner) collectReadyBackendIPs(ctx context.Context) ([]string, error) {
+// ShouldRequeueLoadBalancersForNodeUpdate reports whether a Node update changed LB backend eligibility
+// (Ready condition or Unschedulable state), ignoring routine kubelet status heartbeats.
+func ShouldRequeueLoadBalancersForNodeUpdate(oldObj, newObj any) bool {
+	oldNode, okOld := oldObj.(*corev1.Node)
+	newNode, okNew := newObj.(*corev1.Node)
+	if !okOld || !okNew || oldNode == nil || newNode == nil {
+		return false
+	}
+	return isNodeReady(oldNode) != isNodeReady(newNode) || oldNode.Spec.Unschedulable != newNode.Spec.Unschedulable
+}
+
+func (r *Runner) collectReadyBackendNodes(ctx context.Context) ([]string, []string, error) {
 	nodeList, err := r.kube.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ips := make([]string, 0, len(nodeList.Items))
+	names := make([]string, 0, len(nodeList.Items))
 	for _, n := range nodeList.Items {
 		if n.Spec.Unschedulable {
 			continue
 		}
 		if !isNodeReady(&n) {
 			continue
+		}
+		if trimmedName := strings.TrimSpace(n.Name); trimmedName != "" {
+			names = append(names, trimmedName)
 		}
 		if annIP := strings.TrimSpace(n.Annotations[AnnotationPlatformIP]); annIP != "" {
 			ips = append(ips, annIP)
@@ -374,7 +419,8 @@ func (r *Runner) collectReadyBackendIPs(ctx context.Context) ([]string, error) {
 		}
 	}
 	slices.Sort(ips)
-	return slices.Compact(ips), nil
+	slices.Sort(names)
+	return slices.Compact(ips), slices.Compact(names), nil
 }
 
 func isNodeReady(n *corev1.Node) bool {

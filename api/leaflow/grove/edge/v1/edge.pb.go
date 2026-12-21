@@ -2836,8 +2836,17 @@ type SyncLoadBalancerRequest struct {
 	BackendPlatformIps []string                `protobuf:"bytes,7,rep,name=backend_platform_ips,json=backendPlatformIps,proto3" json:"backend_platform_ips,omitempty"`
 	AllowedSourceCidrs []string                `protobuf:"bytes,8,rep,name=allowed_source_cidrs,json=allowedSourceCidrs,proto3" json:"allowed_source_cidrs,omitempty"`
 	ProxyProtocol      bool                    `protobuf:"varint,9,opt,name=proxy_protocol,json=proxyProtocol,proto3" json:"proxy_protocol,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// Optional regional platform network TypeID (platformnetwork_...) for non-VPC platform clusters,
+	// read by grove-ccm from the Service annotation grove.leaflow.io/platform-network-id.
+	PlatformNetworkId *string `protobuf:"bytes,10,opt,name=platform_network_id,json=platformNetworkId,proto3,oneof" json:"platform_network_id,omitempty"`
+	// Live Ready and schedulable Kubernetes node names observed by grove-ccm for immediate drain/ready sync
+	// against authoritative Grove DB node IPs.
+	ReadyNodeNames []string `protobuf:"bytes,11,rep,name=ready_node_names,json=readyNodeNames,proto3" json:"ready_node_names,omitempty"`
+	// Set true by modern grove-ccm whenever ready_node_names is populated from the live Node list so an empty
+	// ready_node_names slice (all nodes cordoned/NotReady) drains Octavia to 0 backends instead of falling back.
+	ReadyNodeNamesAuthoritative bool `protobuf:"varint,12,opt,name=ready_node_names_authoritative,json=readyNodeNamesAuthoritative,proto3" json:"ready_node_names_authoritative,omitempty"`
+	unknownFields               protoimpl.UnknownFields
+	sizeCache                   protoimpl.SizeCache
 }
 
 func (x *SyncLoadBalancerRequest) Reset() {
@@ -2929,6 +2938,27 @@ func (x *SyncLoadBalancerRequest) GetAllowedSourceCidrs() []string {
 func (x *SyncLoadBalancerRequest) GetProxyProtocol() bool {
 	if x != nil {
 		return x.ProxyProtocol
+	}
+	return false
+}
+
+func (x *SyncLoadBalancerRequest) GetPlatformNetworkId() string {
+	if x != nil && x.PlatformNetworkId != nil {
+		return *x.PlatformNetworkId
+	}
+	return ""
+}
+
+func (x *SyncLoadBalancerRequest) GetReadyNodeNames() []string {
+	if x != nil {
+		return x.ReadyNodeNames
+	}
+	return nil
+}
+
+func (x *SyncLoadBalancerRequest) GetReadyNodeNamesAuthoritative() bool {
+	if x != nil {
+		return x.ReadyNodeNamesAuthoritative
 	}
 	return false
 }
@@ -3927,7 +3957,7 @@ const file_leaflow_grove_edge_v1_edge_proto_rawDesc = "" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1a\n" +
 	"\bprotocol\x18\x02 \x01(\tR\bprotocol\x12\x12\n" +
 	"\x04port\x18\x03 \x01(\x05R\x04port\x12\x1b\n" +
-	"\tnode_port\x18\x04 \x01(\x05R\bnodePort\"\x8b\x03\n" +
+	"\tnode_port\x18\x04 \x01(\x05R\bnodePort\"\xc7\x04\n" +
 	"\x17SyncLoadBalancerRequest\x12\x1d\n" +
 	"\n" +
 	"cluster_id\x18\x01 \x01(\tR\tclusterId\x12+\n" +
@@ -3939,7 +3969,12 @@ const file_leaflow_grove_edge_v1_edge_proto_rawDesc = "" +
 	"\x05ports\x18\x06 \x03(\v2+.leaflow.grove.edge.v1.LoadBalancerPortSpecR\x05ports\x120\n" +
 	"\x14backend_platform_ips\x18\a \x03(\tR\x12backendPlatformIps\x120\n" +
 	"\x14allowed_source_cidrs\x18\b \x03(\tR\x12allowedSourceCidrs\x12%\n" +
-	"\x0eproxy_protocol\x18\t \x01(\bR\rproxyProtocol\"\x9b\x01\n" +
+	"\x0eproxy_protocol\x18\t \x01(\bR\rproxyProtocol\x123\n" +
+	"\x13platform_network_id\x18\n" +
+	" \x01(\tH\x00R\x11platformNetworkId\x88\x01\x01\x12(\n" +
+	"\x10ready_node_names\x18\v \x03(\tR\x0ereadyNodeNames\x12C\n" +
+	"\x1eready_node_names_authoritative\x18\f \x01(\bR\x1breadyNodeNamesAuthoritativeB\x16\n" +
+	"\x14_platform_network_id\"\x9b\x01\n" +
 	"\x18SyncLoadBalancerResponse\x12)\n" +
 	"\x10external_address\x18\x01 \x01(\tR\x0fexternalAddress\x12T\n" +
 	"\x0fallocated_ports\x18\x02 \x03(\v2+.leaflow.grove.edge.v1.LoadBalancerPortSpecR\x0eallocatedPorts\"[\n" +
@@ -4205,6 +4240,7 @@ func file_leaflow_grove_edge_v1_edge_proto_init() {
 	file_leaflow_grove_edge_v1_edge_proto_msgTypes[20].OneofWrappers = []any{}
 	file_leaflow_grove_edge_v1_edge_proto_msgTypes[31].OneofWrappers = []any{}
 	file_leaflow_grove_edge_v1_edge_proto_msgTypes[35].OneofWrappers = []any{}
+	file_leaflow_grove_edge_v1_edge_proto_msgTypes[40].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
