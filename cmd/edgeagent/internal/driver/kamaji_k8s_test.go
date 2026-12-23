@@ -518,7 +518,7 @@ func TestKamajiDriver_CiliumENIVPCNativeRoutingAndPodCIDRStamping(t *testing.T) 
 		CniType:           typev1.CniType_CNI_TYPE_CILIUM_ENI,
 		ApiServerDomain:   "native.k8s.hk-tp-1.grove.leaflow.cloud",
 		Addons: []*edgev1.DesiredAddonSpec{
-			{AddonType: "cilium", Version: "1.19.1", Enabled: true, ConfigJson: `{"devices":"ens3"}`},
+			{AddonType: "cilium", Version: "1.19.1", Enabled: true, ConfigJson: `{"devices":"eth0 ens3 enp1s0"}`},
 		},
 	}
 
@@ -559,6 +559,7 @@ func TestKamajiDriver_CiliumENIVPCNativeRoutingAndPodCIDRStamping(t *testing.T) 
 	job, err := seedKube.BatchV1().Jobs(ns).Get(ctx, "grove-bootstrap-cilium", metav1.GetOptions{})
 	require.NoError(t, err)
 	script := strings.Join(job.Spec.Template.Spec.Containers[0].Command, " ")
+	require.Contains(t, script, "--set-string 'devices=eth0 ens3 enp1s0'")
 	require.Contains(t, script, "--set routingMode=native")
 	require.Contains(t, script, `--set ipv4NativeRoutingCIDR="10.244.0.0/16"`)
 	require.Contains(t, script, "--set autoDirectNodeRoutes=false")
@@ -713,4 +714,95 @@ func TestKamajiDriver_DynamicStorageClassesAndAddonAutoUpgrade(t *testing.T) {
 	msDep, err := tenantKube.AppsV1().Deployments(metav1.NamespaceSystem).Get(ctx, "metrics-server", metav1.GetOptions{})
 	require.NoError(t, err)
 	require.Equal(t, "registry.k8s.io/metrics-server/metrics-server:v0.7.3", msDep.Spec.Template.Spec.Containers[0].Image)
+}
+
+func TestKamajiDriver_CiliumDevicesNormalizationAndInjectionGuard(t *testing.T) {
+	tests := []struct {
+		name      string
+		config    string
+		wantFlag  string
+		forbidKey bool
+	}{
+		{
+			name:     "space-separated multi-device list",
+			config:   `{"devices":"eth0 ens3 enp1s0"}`,
+			wantFlag: "--set-string 'devices=eth0 ens3 enp1s0'",
+		},
+		{
+			name:     "comma-separated list normalized to spaces for Helm safety",
+			config:   `{"devices":"eth1,ens4,enp2s0"}`,
+			wantFlag: "--set-string 'devices=eth1 ens4 enp2s0'",
+		},
+		{
+			name:     "wildcard and exclusion filter preserved",
+			config:   `{"devices":"eth+,!eth0"}`,
+			wantFlag: "--set-string 'devices=eth+ !eth0'",
+		},
+		{
+			name:      "shell metacharacters rejected fail-closed",
+			config:    `{"devices":"eth0; rm -rf /"}`,
+			forbidKey: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			seedKube := kubefake.NewSimpleClientset()
+			tenantKube := kubefake.NewSimpleClientset()
+			scheme := runtime.NewScheme()
+			seedDyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+				driver.TenantControlPlaneGVR: "TenantControlPlaneList",
+				driver.DataStoreGVR:          "DataStoreList",
+			})
+			drv := driver.NewKamajiK8sDriver(
+				t.TempDir(),
+				seedKube,
+				seedDyn,
+				func([]byte) (kubernetes.Interface, error) { return tenantKube, nil },
+			)
+			cid := "gcls_01dev_" + strings.ReplaceAll(tc.name[:4], " ", "")
+			ns := driver.TenantNamespace(cid)
+			desired := &edgev1.DesiredCluster{
+				ClusterId:         cid,
+				DesiredGeneration: 1,
+				KubernetesVersion: "1.37.4",
+				ControlPlaneTier:  typev1.ControlPlaneTier_CONTROL_PLANE_TIER_STANDARD,
+				EtcdDatastoreName: "etcd-shared-01",
+				PodCidr:           "10.244.0.0/16",
+				ServiceCidr:       "10.96.0.0/16",
+				CniType:           typev1.CniType_CNI_TYPE_CILIUM_OVERLAY,
+				ApiServerDomain:   "dev.k8s.hk-tp-1.grove.leaflow.cloud",
+				Addons: []*edgev1.DesiredAddonSpec{
+					{AddonType: "cilium", Version: "1.19.1", Enabled: true, ConfigJson: tc.config},
+				},
+			}
+			_, err := drv.ReconcileCluster(ctx, desired)
+			require.NoError(t, err)
+			tcpCR, err := seedDyn.Resource(driver.TenantControlPlaneGVR).Namespace(ns).Get(ctx, "apiserver", metav1.GetOptions{})
+			require.NoError(t, err)
+			require.NoError(t, unstructured.SetNestedMap(tcpCR.Object, map[string]any{
+				"kubernetes": map[string]any{"version": map[string]any{"status": "Ready", "version": "v1.37.4"}},
+			}, "status"))
+			_, err = seedDyn.Resource(driver.TenantControlPlaneGVR).Namespace(ns).Update(ctx, tcpCR, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			_, err = seedKube.CoreV1().Secrets(ns).Create(ctx, &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "apiserver-admin-kubeconfig", Namespace: ns},
+				Data:       map[string][]byte{"admin.conf": []byte("apiVersion: v1\nkind: Config\n")},
+			}, metav1.CreateOptions{})
+			require.NoError(t, err)
+
+			_, err = drv.ReconcileCluster(ctx, desired)
+			require.NoError(t, err)
+
+			job, err := seedKube.BatchV1().Jobs(ns).Get(ctx, "grove-bootstrap-cilium", metav1.GetOptions{})
+			require.NoError(t, err)
+			script := strings.Join(job.Spec.Template.Spec.Containers[0].Command, " ")
+			if tc.forbidKey {
+				require.NotContains(t, script, "devices=")
+			} else {
+				require.Contains(t, script, tc.wantFlag)
+			}
+		})
+	}
 }

@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	batchv1 "k8s.io/api/batch/v1"
@@ -2386,8 +2387,8 @@ func (k *KamajiDriver) reconcileTenantCNIAddon(ctx context.Context, ns string, t
 			if rawCfg := strings.TrimSpace(ad.GetConfigJson()); rawCfg != "" {
 				var cfgMap map[string]any
 				if json.Unmarshal([]byte(rawCfg), &cfgMap) == nil {
-					if dev, ok := cfgMap["devices"].(string); ok && regexp.MustCompile(`^[a-zA-Z0-9,._-]+$`).MatchString(strings.TrimSpace(dev)) {
-						ciliumDevices = strings.TrimSpace(dev)
+					if dev, ok := cfgMap["devices"].(string); ok {
+						ciliumDevices = normalizeCiliumDevices(dev)
 					}
 				}
 			}
@@ -2427,7 +2428,9 @@ func (k *KamajiDriver) reconcileTenantCNIAddon(ctx context.Context, ns string, t
 	}
 	extraSet := ""
 	if ciliumDevices != "" {
-		extraSet += fmt.Sprintf("--set devices=%q ", ciliumDevices)
+		// Space-separated values avoid Helm --set splitting on commas while Cilium's chart
+		// renders strings directly into cilium-config.devices.
+		extraSet += fmt.Sprintf("--set-string 'devices=%s' ", ciliumDevices)
 	}
 	if repo := strings.TrimRight(strings.TrimSpace(cfg.CiliumImageRepository), "/"); repo != "" {
 		extraSet += fmt.Sprintf("--set image.repository=%q --set operator.image.repository=%q ", repo+"/cilium", repo+"/operator")
@@ -2499,6 +2502,27 @@ const cloudProviderUninitializedTaint = "node.cloudprovider.kubernetes.io/uninit
 
 // reconcileUninitializedNodes performs Seed-side Cloud Controller Manager node initialization for
 // kubelet --cloud-provider=external nodes: it verifies the backing Compute VM via central
+var ciliumDeviceTokenRe = regexp.MustCompile(`^!?[a-zA-Z0-9._-]+\+?$`)
+
+// normalizeCiliumDevices parses comma- or space-separated Cilium device filter tokens
+// (supporting exact names, '+' prefix wildcards, and '!' exclusions) and returns a
+// space-separated string safe to pass to Helm --set-string. Any invalid token rejects the
+// entire value fail-closed.
+func normalizeCiliumDevices(raw string) string {
+	tokens := strings.FieldsFunc(strings.TrimSpace(raw), func(r rune) bool {
+		return r == ',' || unicode.IsSpace(r)
+	})
+	if len(tokens) == 0 {
+		return ""
+	}
+	for _, tok := range tokens {
+		if !ciliumDeviceTokenRe.MatchString(tok) {
+			return ""
+		}
+	}
+	return strings.Join(tokens, " ")
+}
+
 // buildCiliumCNIModeHelmFlags builds Cilium Helm --set flags for either cilium_overlay (VXLAN cluster-pool)
 // or cilium_eni (VPC-native Pod IP routing backed by Compute OVN static routes + eBPF ip-masq-agent).
 func buildCiliumCNIModeHelmFlags(desired *edgev1.DesiredCluster, podCIDR string) string {
